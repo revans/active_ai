@@ -16,7 +16,7 @@ module ActiveAI
         private
 
         def call_api(query)
-          uri  = URI("https://api.firecrawl.dev/v1/search")
+          uri  = URI("https://api.firecrawl.dev/v2/search")
           http = Net::HTTP.new(uri.host, uri.port)
           http.use_ssl      = true
           http.open_timeout = 5
@@ -25,12 +25,13 @@ module ActiveAI
           request = Net::HTTP::Post.new(uri)
           request["Authorization"] = "Bearer #{api_key}"
           request["Content-Type"]  = "application/json"
-          request.body = JSON.generate(query: query, limit: 5)
+          request.body = JSON.generate(query: query, sources: ["web"], limit: 5)
 
           response = http.request(request)
           return [] unless response.is_a?(Net::HTTPSuccess)
 
-          JSON.parse(response.body).fetch("data", []).map do |search_result|
+          # v2 answers { success:, data: { web: [...] } }; v1 answered data as a bare array.
+          JSON.parse(response.body).dig("data", "web").to_a.map do |search_result|
             { title: search_result["title"], url: search_result["url"], body: search_result["markdown"].presence || search_result["description"].presence || "" }
           end
         rescue => api_error

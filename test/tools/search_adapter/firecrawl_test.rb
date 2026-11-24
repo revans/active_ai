@@ -23,7 +23,7 @@ class ActiveAIToolsSearchAdapterFirecrawlTest < ActiveSupport::TestCase
   test "falls back to the ENV var when config.search_api_key is not set" do
     ENV["FIRECRAWL_API_KEY"] = "env-key"
 
-    stub_net_http_response(response_class: Net::HTTPOK, body: { data: [] }.to_json) do
+    stub_net_http_response(response_class: Net::HTTPOK, body: { success: true, data: { web: [] } }.to_json) do
       assert_equal "No results found.", @adapter.search("ruby")
     end
   end
@@ -33,7 +33,7 @@ class ActiveAIToolsSearchAdapterFirecrawlTest < ActiveSupport::TestCase
     ActiveAI.config.search_api_key = "config-key"
     seen_auth = nil
 
-    stub_net_http_response(response_class: Net::HTTPOK, body: { data: [] }.to_json,
+    stub_net_http_response(response_class: Net::HTTPOK, body: { success: true, data: { web: [] } }.to_json,
                             on_request: ->(request) { seen_auth = request["Authorization"] }) do
       @adapter.search("ruby")
     end
@@ -43,7 +43,7 @@ class ActiveAIToolsSearchAdapterFirecrawlTest < ActiveSupport::TestCase
 
   test "parses a successful response, preferring markdown over description" do
     ENV["FIRECRAWL_API_KEY"] = "env-key"
-    body = { data: [{ "title" => "Ruby", "url" => "https://ruby-lang.org", "markdown" => "md body", "description" => "desc body" }] }.to_json
+    body = { success: true, data: { web: [{ "title" => "Ruby", "url" => "https://ruby-lang.org", "markdown" => "md body", "description" => "desc body" }] } }.to_json
 
     stub_net_http_response(response_class: Net::HTTPOK, body: body) do
       result = @adapter.search("ruby")
@@ -53,12 +53,24 @@ class ActiveAIToolsSearchAdapterFirecrawlTest < ActiveSupport::TestCase
 
   test "falls back to description when markdown is blank" do
     ENV["FIRECRAWL_API_KEY"] = "env-key"
-    body = { data: [{ "title" => "Ruby", "url" => "https://ruby-lang.org", "markdown" => "", "description" => "desc body" }] }.to_json
+    body = { success: true, data: { web: [{ "title" => "Ruby", "url" => "https://ruby-lang.org", "markdown" => "", "description" => "desc body" }] } }.to_json
 
     stub_net_http_response(response_class: Net::HTTPOK, body: body) do
       result = @adapter.search("ruby")
       assert_equal "## Ruby\nhttps://ruby-lang.org\ndesc body", result
     end
+  end
+
+  test "calls the v2 search endpoint and asks for web results" do
+    ENV["FIRECRAWL_API_KEY"] = "env-key"
+    seen = nil
+
+    stub_net_http_response(response_class: Net::HTTPOK, body: { success: true, data: { web: [] } }.to_json,
+                            on_request: ->(request) { seen = [request.path, JSON.parse(request.body)] }) do
+      @adapter.search("ruby")
+    end
+
+    assert_equal ["/v2/search", { "query" => "ruby", "sources" => ["web"], "limit" => 5 }], seen
   end
 
   test "returns a no-results message on a non-success HTTP response" do
