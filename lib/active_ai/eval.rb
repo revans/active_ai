@@ -71,6 +71,22 @@ module ActiveAI
       def baseline_dir = @baseline_dir || ENV["EVAL_BASELINES"].presence || Rails.root.join("test/ai/baselines")
       def baseline = Eval::Fields::Baseline.new(baseline_dir)
 
+      # What the providers charge, supplied by the app (the gem has no price list): { "model" => { input:, output: } } in dollars per
+      # million tokens, set here or read from test/ai/prices.yml (EVAL_PRICES=path moves it).
+      def prices=(table)
+        @prices = Eval::Cost.parse(table)
+      end
+
+      def prices
+        @prices ||= begin
+          path = ENV["EVAL_PRICES"].presence || Rails.root.join("test/ai/prices.yml")
+          File.exist?(path) ? Eval::Cost.parse(YAML.safe_load_file(path)) : {}
+        end
+      end
+
+      def spent = (@spent ||= Eval::Cost::Spent.new)
+      def reset_spent = (@spent = Eval::Cost::Spent.new)
+
       def scorecard = (@scorecard ||= Eval::Scorecard.new)
       def reset_scorecard = (@scorecard = Eval::Scorecard.new)
 
@@ -142,6 +158,7 @@ module ActiveAI
       (@asks ||= []) << { request: request, response: response.as_json, raw: response.raw }
       @last_text = response.text.to_s
       ActiveAI::Eval.observed.add(response)
+      ActiveAI::Eval.spent.add(response)
       response
     end
 
@@ -242,4 +259,5 @@ end
 require "active_ai/eval/comparison"
 require "active_ai/eval/recording"
 require "active_ai/eval/fields"
+require "active_ai/eval/cost"
 require "active_ai/eval/plan"

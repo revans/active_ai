@@ -133,6 +133,7 @@ All environment variables:
 | `REPLAY=1` | off | Score the newest recording of each eval again, with no model call and no key. See [Replaying](#replaying-recorded-answers). |
 | `BASELINE=1` | off | Record the fields the providers sent in `test/ai/baselines/shapes.jsonl` (`NOTE="why"` adds a reason). See [New fields](#new-fields-from-a-provider). |
 | `EVAL_BASELINES=dir` | `test/ai/baselines` | Where `shapes.jsonl` lives. |
+| `EVAL_PRICES=path` | `test/ai/prices.yml` | Your prices, for the [cost](#cost) lines. |
 | `EVAL_RECORD=path` | `tmp/ai_eval_runs.jsonl` | Where runs are recorded and replayed from. |
 | `FILES=glob,glob` | `test/evals/**/*_eval.rb` | Which eval files to load. |
 | `ONLY=text` | all | Only evals whose class or name contains the text (case-insensitive; spaces count as underscores). |
@@ -216,6 +217,40 @@ sent (model, system prompt, messages, tools). If the prompt, model or message ch
 from the recorded one`: the old answers say nothing about the new prompt, so record again with `RUN=1`. An eval with nothing
 recorded is skipped. The fingerprint cannot see a tool whose behavior changed: a replay scores recorded answers, it does not re-run tools.
 
+## Cost
+
+After a run, the task prints the tokens the calls used, per provider and model:
+
+```
+Tokens used
+  anthropic claude-haiku-5-5: 10 calls, 7875 in, 4835 out, $0.03
+```
+
+The dollars appear only when **you** give a price. ActiveAI has no price list: prices change, and a stale list is worse than none.
+Put them in `test/ai/prices.yml` (dollars per million tokens), or set them in code:
+
+```yaml
+# test/ai/prices.yml
+claude-haiku-5-5:
+  input: 1.00
+  output: 5.00
+```
+
+```ruby
+ActiveAI::Eval.prices = { "claude-haiku-5-5" => { input: 1.0, output: 5.0 } }
+```
+
+A price matches the exact model name, or the longest listed name the served model starts with (so `claude-haiku-5-5` covers a dated id). A price
+that is missing or not a number raises, naming the model.
+
+**The plan estimates too.** With prices set and an earlier recorded run, the plan prints
+`cost: about $0.03 for input and output tokens, from each eval's last recorded run`: the average tokens of each eval's recorded runs times the runs the plan asks
+for. An eval with no recording, or whose model has no price, is left out and named, so a low number is never passed off as the whole. The first
+run of a new eval has no estimate. Treat it as a guide: an agent that loops over tools, or a changed prompt, uses different tokens.
+
+Only input and output are priced. Providers count cached tokens differently (some include them in the input count, some do not), so cache tokens
+are shown separately as `N cache (not priced)` instead of being guessed at. Under `REPLAY=1` the totals say they are the recorded answers' tokens: nothing was spent now.
+
 ## New fields from a provider
 
 A model update can start sending data it did not send before. Evals keep the raw reply of every call ([`Response#raw`](response.md#raw)),
@@ -251,7 +286,6 @@ keyed by data (a map of ids) would show one path per key.
 - `assert_judged`: asking a second model to grade an answer. It needs a fixed judge model and a spot-check against human
   scores before it can be trusted.
 - Baselines and regression reports (compare this run with the last one).
-- A cost estimate in the plan. It shows the call count only: ActiveAI has no price list.
 
 ## The blind-comparison harness
 

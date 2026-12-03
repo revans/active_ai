@@ -156,6 +156,7 @@ class ActiveAIEvalTaskTest < ActiveSupport::TestCase
     output, status = run_task(env)
     assert status.success?, output
     assert_match "no baseline yet", output
+    assert_match "Tokens used", output
     refute File.exist?(File.join(@dir, "baselines", "shapes.jsonl"))
 
     output, status = run_task(env.merge("BASELINE" => "1", "NOTE" => "first look"))

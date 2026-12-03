@@ -39,6 +39,19 @@ module ActiveAI
     # case-insensitivity is written into the pattern.
     def name_filter = only && "/(?i:#{Regexp.escape(only)})/"
 
+    # An estimate from the last recording of each eval and the prices the app set, or the reason there is none.
+    def cost_line
+      prices = Eval.prices
+      return "  cost: no prices set, so no estimate (docs/evals.md#cost)" if prices.empty?
+
+      estimate = Eval::Cost::Estimate.new(items, variants, Eval::Recording.new(Eval.record_path), prices)
+      return "  cost: no estimate yet (needs a recorded run of these evals, and a price for its model)" unless estimate.any?
+
+      line = "  cost: about #{Eval::Cost.money(estimate.dollars)} for input and output tokens, from each eval's last recorded run"
+      line += "; not counted (no recording or price): #{estimate.left_out.join(', ')}" if estimate.left_out.any?
+      line
+    end
+
     def to_s
       lines = [ "AI evals (#{Eval.replay? ? 'replaying recorded answers: no model calls' : (Eval.live? ? 'running' : 'plan only, nothing sent')})" ]
       if variants
@@ -53,6 +66,7 @@ module ActiveAI
       end
       lines << (Eval.replay? ? "  calls: 0 (scoring the newest recording of each eval from #{Eval.record_path})" :
                 "  calls: at least #{calls} real model calls#{" (#{items.sum(&:runs)} per variant)" if variants} (more for agents that use tools)")
+      lines << cost_line unless Eval.replay?
       lines.join("\n")
     end
   end
