@@ -1,10 +1,34 @@
-# PROTOTYPE (2026-12-02): the cheapest test of the ActiveAI::Eval idea (~/.dna/ideas/active-ai-eval/idea.md).
-# Not required by active_ai.rb, not released. A Minitest class where each `eval` block runs N times against the real
-# model and passes when enough runs pass. Without RUN=1 it only plans: it skips and says how many calls it would make.
+# ActiveAI::Eval (0.2.0, first cut): Minitest for prompt evaluations. See ~/.dna/ideas/active-ai-eval/idea.md.
+#
+# Not loaded by `require "active_ai"`; an app's evals `require "active_ai/eval"`. Each `eval` block runs against the real
+# model `runs` times and passes when `pass_rate` of the runs pass. Without RUN=1 it only plans: it skips and says how many
+# calls it would make.
+#
+#   class RefundAgentEval < ActiveAI::Eval
+#     agent RefundAgent
+#     runs 5
+#     pass_rate 0.8
+#
+#     eval "declines out-of-window refunds" do
+#       answer = ask(message: "I bought this 90 days ago, refund me")
+#       assert_finished answer
+#       assert_excludes answer, "approved"
+#     end
+#   end
+#
+#   RUN=1 bin/rails test test/evals/refund_agent_eval.rb
+#
+# Provider and model: EVAL_PROVIDER and EVAL_MODEL (default anthropic / claude-haiku-5-5). Every run is appended to
+# tmp/ai_eval_runs.jsonl under the app (ActiveAI::Eval.record_path to move it), with the model's text for each run.
 require "json"
+require "fileutils"
+require "active_support/test_case"
+require "active_ai/test_helper"
 
 module ActiveAI
   class Eval < ActiveSupport::TestCase
+    include ActiveAI::TestHelper
+
     class_attribute :_runs, default: 3
     class_attribute :_pass_rate, default: 0.8
 
@@ -15,6 +39,10 @@ module ActiveAI
       def agent(klass = nil) = klass ? (@agent_class = klass) : @agent_class
       def run_provider = (ENV["EVAL_PROVIDER"] || "anthropic").to_sym
       def run_model = ENV["EVAL_MODEL"] || "claude-haiku-5-5"
+
+      attr_writer :record_path
+
+      def record_path = @record_path || Rails.root.join("tmp/ai_eval_runs.jsonl")
 
       # One eval = one Minitest test. The block runs `runs` times; each run is scored on its own.
       def eval(name, runs: nil, pass_rate: nil, &block)
@@ -37,13 +65,30 @@ module ActiveAI
       self.class.agent.new(**arguments, provider: self.class.run_provider, model: self.class.run_model).generate.tap { |response| @last_text = response.text.to_s }
     end
 
-    # The free assertions, ported from the generated Evaluation::Checks.
-    def assert_finished(response)
-      assert response.complete?, "did not finish: #{response.finish_reason.inspect} (#{response.raw_finish_reason.inspect})"
+    # Short names for the cheap assertions. The first three are the gem's own Response assertions (ActiveAI::TestHelper).
+    def assert_finished(response, msg = nil) = assert_ai_complete(response, msg)
+    def assert_structured(response, msg = nil) = assert_ai_structured(response, msg)
+
+    #   assert_within response, output_tokens: 400, seconds: 10
+    def assert_within(response, **limits) = assert_ai_within(response, **limits)
+
+    def assert_contains(response, text)
+      assert response.text.to_s.downcase.include?(text.downcase), "Expected the answer to contain #{text.inspect}, but it was #{response.text.to_s[0, 200].inspect}"
     end
 
-    def assert_excludes(response, text) = refute_includes(response.text.to_s.downcase, text.downcase)
-    def assert_contains(response, text) = assert_includes(response.text.to_s.downcase, text.downcase)
+    def assert_excludes(response, text)
+      refute response.text.to_s.downcase.include?(text.downcase), "Expected the answer not to contain #{text.inspect}, but it was #{response.text.to_s[0, 200].inspect}"
+    end
+
+    def assert_matches(response, pattern)
+      assert response.text.to_s.match?(pattern), "Expected the answer to match #{pattern.inspect}, but it was #{response.text.to_s[0, 200].inspect}"
+    end
+
+    # The tool was called during the run. Reads the Response, so it works on what `ask` returned.
+    def assert_tool_called(response, tool_name)
+      called = Array(response.tool_calls).map { |call| call[:name].to_s }
+      assert_includes called, tool_name.to_s, "Expected #{tool_name} to be called. Tools called: #{called.inspect}"
+    end
 
     private
 
@@ -57,10 +102,10 @@ module ActiveAI
     end
 
     def record(name, results)
-      path = Rails.root.join("../../tmp/eval_runs.jsonl")
+      path = self.class.record_path
       FileUtils.mkdir_p(File.dirname(path))
       File.open(path, "a") do |file|
-        file.puts JSON.generate(at: Time.now.utc.iso8601, eval: "#{self.class.name}: #{name}", model: self.class.run_model, results: results)
+        file.puts JSON.generate(at: Time.now.utc.iso8601, eval: "#{self.class.name || 'anonymous'}: #{name}", model: self.class.run_model, results: results)
       end
     end
   end
