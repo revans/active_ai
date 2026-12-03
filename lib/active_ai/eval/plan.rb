@@ -45,7 +45,7 @@ module ActiveAI
         lines << "  comparing #{variants.size} #{variants.size == 1 ? "variant" : "variants"}:"
         variants.each { |variant| lines << "    #{variant.label} (key #{ActiveAI.config.api_key_for(variant.provider).present? ? 'found' : 'MISSING'})" }
       else
-        lines << "  provider: #{provider} (#{model}, key #{key_found? ? 'found' : 'MISSING'})"
+        lines << "  provider: #{provider} (#{model || "the agent's default model"}, key #{key_found? ? 'found' : 'MISSING'})"
       end
       items.group_by(&:klass).each do |klass, group|
         lines << "  #{klass.name || 'anonymous'}"

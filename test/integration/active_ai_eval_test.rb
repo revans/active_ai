@@ -85,13 +85,122 @@ class ActiveAIEvalTest < ActiveSupport::TestCase
     refute_match "run 1:", message
   end
 
-  test "a provider error is one failed run, not a crash of the eval" do
+  test "a provider error is a run with no answer: the eval fails as a provider error, not as a prompt failure, and does not crash" do
     ENV["RUN"] = "1"
     result = run_eval([ "ok", :error, "ok", "ok", "ok" ], runs: 5, pass_rate: 0.8, &check_says_ok)
 
-    refute failed?(result), "4 of 5 runs passed, one run errored"
+    assert failed?(result), "an eval with a run the provider never answered is not green"
     assert_empty result.failures.grep(Minitest::UnexpectedError)
-    assert_includes File.read(@record_path), "boom"
+    message = result.failures.first.message
+    assert_match "PROVIDER ERROR, not a prompt result", message
+    assert_match "1 of 5 runs got no answer (4/4 of the answered runs passed)", message
+    assert_match "run 2: ActiveAI::ProviderError: boom", message
+    refute_match "runs passed (needs", message, "it must not read as a pass-rate failure"
+
+    line = JSON.parse(File.readlines(@record_path).last)
+    assert_equal [ nil, true, nil, nil, nil ], line["results"].map { |r| r["no_answer"] }
+  end
+
+  test "a timeout is a run with no answer too, and not a crash" do
+    ENV["RUN"] = "1"
+    ScriptedAgent.script = [ "ok" ]
+    record_path = @record_path
+    klass = Class.new(ActiveAI::Eval) do
+      agent ScriptedAgent
+      self.record_path = record_path
+      eval("slow", runs: 2, pass_rate: 0.5) { raise Timeout::Error, "execution expired" }
+    end
+    @created << klass
+    result = klass.new("test_eval_slow").run
+
+    assert_empty result.failures.grep(Minitest::UnexpectedError)
+    assert_match "PROVIDER ERROR", result.failures.first.message
+    assert_match "2 of 2 runs got no answer (0/0 of the answered runs passed)", result.failures.first.message
+    assert_match "Timeout::Error: execution expired", result.failures.first.message
+  end
+
+  test "an answer the agent could not use (cut off) is still a failed run, not a missing answer" do
+    ENV["RUN"] = "1"
+    klass = Class.new(ActiveAI::Eval) do
+      agent ScriptedAgent
+      self.record_path = File.join(Dir.mktmpdir, "runs.jsonl")
+      eval("cut", runs: 2, pass_rate: 1.0) { raise ActiveAI::OutputTruncatedError, "cut off" }
+    end
+    @created << klass
+    ScriptedAgent.script = [ "ok" ]
+    message = klass.new("test_eval_cut").run.failures.first.message
+
+    assert_match "0/2 runs passed", message
+    refute_match "PROVIDER ERROR", message
+  end
+
+  test "EVAL_PROVIDER alone does not send another provider's model name" do
+    keep = ENV.values_at("EVAL_PROVIDER", "EVAL_MODEL")
+    ENV.delete("EVAL_PROVIDER"); ENV.delete("EVAL_MODEL")
+    assert_equal :anthropic, ActiveAI::Eval.run_provider
+    assert_equal "claude-haiku-5-5", ActiveAI::Eval.run_model, "neither set: the cheap default"
+
+    ENV["EVAL_PROVIDER"] = "openai"
+    assert_equal :openai, ActiveAI::Eval.run_provider
+    assert_nil ActiveAI::Eval.run_model, "a provider with no model: the agent's own default, never a Claude name"
+
+    ENV["EVAL_MODEL"] = "gpt-5.6-luna"
+    assert_equal "gpt-5.6-luna", ActiveAI::Eval.run_model
+
+    ENV.delete("EVAL_PROVIDER")
+    assert_equal "gpt-5.6-luna", ActiveAI::Eval.run_model, "an explicit model always wins"
+  ensure
+    ENV["EVAL_PROVIDER"], ENV["EVAL_MODEL"] = keep
+  end
+
+  test "the model an agent is asked for follows the provider default rule" do
+    ENV["RUN"] = "1"
+    keep = ENV["EVAL_PROVIDER"]
+    ENV["EVAL_PROVIDER"] = "openai"
+    seen = []
+    agent = Class.new(ScriptedAgent) { define_method(:initialize) { |**arguments| seen << arguments.slice(:provider, :model); super(**arguments) } }
+    ScriptedAgent.script = [ "ok" ]
+    klass = Class.new(ActiveAI::Eval) { self.record_path = File.join(Dir.mktmpdir, "r.jsonl") }
+    klass.agent agent
+    klass.eval("one", runs: 1) { ask(message: "hi") }
+    @created << klass
+    klass.new("test_eval_one").run
+
+    assert_equal [ { provider: :openai, model: nil } ], seen
+  ensure
+    ENV["EVAL_PROVIDER"] = keep
+  end
+
+  test "a subclass of an eval class inherits its agent and can replace it" do
+    parent = Class.new(ActiveAI::Eval) { agent ScriptedAgent }
+    child = Class.new(parent)
+    other = Class.new(parent) { agent String }
+    @created.push(parent, child, other)
+
+    assert_same ScriptedAgent, child.agent
+    assert_same String, other.agent
+    assert_same ScriptedAgent, parent.agent, "replacing it in a subclass leaves the parent alone"
+  end
+
+  test "runs and pass_rate are checked where they are written" do
+    klass = Class.new(ActiveAI::Eval)
+    @created << klass
+
+    [ 0, -1, 2.5, "3", nil ].each do |bad|
+      error = assert_raises(ArgumentError, "runs #{bad.inspect}") { klass.runs(bad) }
+      assert_match "runs must be a whole number, 1 or more", error.message
+      assert_raises(ArgumentError) { klass.eval("x", runs: bad) { } } unless bad.nil?
+    end
+    [ -0.1, 1.1, 80, "0.8" ].each do |bad|
+      error = assert_raises(ArgumentError, "pass_rate #{bad.inspect}") { klass.pass_rate(bad) }
+      assert_match "pass_rate must be between 0 and 1", error.message
+      assert_raises(ArgumentError) { klass.eval("x", pass_rate: bad) { } }
+    end
+
+    klass.runs 1
+    klass.pass_rate 0
+    klass.pass_rate 1
+    assert_empty klass._evals, "nothing was registered by the rejected calls"
   end
 
   test "every run is recorded with the model's text, in the path the class names" do

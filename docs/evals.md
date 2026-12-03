@@ -71,8 +71,8 @@ You can also run a single file as a Minitest test: `RUN=1 bin/rails test test/ev
 | | |
 |---|---|
 | `agent RefundAgent` | The agent every `ask` calls. |
-| `runs 5` | How many times each eval runs. Default 3. |
-| `pass_rate 0.8` | The share of runs that must pass. Default 0.8. |
+| `runs 5` | How many times each eval runs: a whole number, 1 or more. Default 3. |
+| `pass_rate 0.8` | The share of runs that must pass, from 0 to 1 (`0.8` is 80%). Default 0.8. |
 | `eval "name", runs: 10, pass_rate: 0.9 do ... end` | One eval. `runs:` and `pass_rate:` override the class for this eval. |
 | `ask(message: "...")` | Builds the agent, calls the model, returns the `ActiveAI::Response`. Everything you pass goes to `agent.new`. |
 
@@ -100,11 +100,15 @@ These cost nothing extra: they only look at the `Response` you already paid for.
 Minitest assertions (`assert_operator`, `refute_match`) work as well. Checks that use word lists are heuristics: a pass
 means "nothing obviously wrong", never "good".
 
-### What counts as a failed run
+### What counts as a failed run, and what is not a result at all
 
-- A failed assertion.
-- A provider error (`ActiveAI::Error`: a bad key, an outage). One bad call is one failed run, not a crashed eval.
-- A refusal or an answer cut off at the token limit is a `Response`, not an error: `assert_finished` is what fails it.
+- **A failed run:** a failed assertion, or an answer the agent could not use (`OutputTruncatedError`, a structured answer that
+  did not parse). A refusal or an answer cut off at the token limit is a `Response`: `assert_finished` is what fails it.
+- **A run with no answer:** the provider never answered (`ActiveAI::ProviderError`: a bad key, a 401, an outage; or a
+  `Timeout::Error`). That says nothing about your prompt, so it is **not counted in the pass rate**. The eval fails with a
+  message that starts `PROVIDER ERROR, not a prompt result`, says how many runs got no answer and what the answered ones scored,
+  and lists each error. In a comparison the scorecard shows it apart: `4/4 (100%) +1 no answer`, or `no answer` when none of a
+  variant's runs got one. Fix the key or the outage and run again; do not touch the prompt.
 
 Any other exception is a bug in your eval and stops it. In particular, **parse the model's output defensively**. A model
 asked for JSON sometimes does not return it, and that is a failed run, not a crash:
@@ -129,7 +133,7 @@ All environment variables:
 | `FILES=glob,glob` | `test/evals/**/*_eval.rb` | Which eval files to load. |
 | `ONLY=text` | all | Only evals whose class or name contains the text (case-insensitive; spaces count as underscores). |
 | `EVAL_PROVIDER=openai` | `anthropic` | The provider for an ordinary run. |
-| `EVAL_MODEL=...` | `claude-haiku-5-5` | The model for an ordinary run. |
+| `EVAL_MODEL=...` | `claude-haiku-5-5`, only while the provider is the default too | The model for an ordinary run. Set `EVAL_PROVIDER` without `EVAL_MODEL` and the agent's own default model for that provider is used. |
 
 `bin/rails ai:eval` exits non-zero when an eval fails, so it can gate a CI job, which you would run on purpose and with keys.
 

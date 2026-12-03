@@ -4,9 +4,9 @@ namespace :ai do
        "Compare: PROVIDERS=anthropic:claude-haiku-5-5,openai  VERSIONS=v1,v2"
   task eval: :environment do
     require "active_ai/eval"
-    # An eval file that requires the app's test_helper installs Minitest's autorun, which would run every eval a second time at
-    # exit (a second bill) or print skips after a plan. This task is the one place that runs them.
-    Minitest.class_variable_set(:@@installed_at_exit, true) if Minitest.class_variable_defined?(:@@installed_at_exit)
+    # An eval file that requires the app's test_helper calls Minitest.autorun, which would run every eval a second time at exit
+    # (a second bill) or print skips after a plan. This task is the one place that runs them, so autorun does nothing here.
+    Minitest.define_singleton_method(:autorun) { }
     test_dir = Rails.root.join("test").to_s
     $LOAD_PATH.unshift(test_dir) unless $LOAD_PATH.include?(test_dir)
 

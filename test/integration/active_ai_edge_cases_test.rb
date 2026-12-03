@@ -60,8 +60,16 @@ class ActiveAIEdgeCasesTest < ActiveSupport::TestCase
     agent.complete
     assert_equal 1, agent.last_tool_call_results.size
 
-    # Second call: no tool invocations
-    stub_provider(agent, response: "second")
+    # Second call: no tool invocations. Stubbing the same agent again replaces the first stub without a redefinition warning.
+    _output, warnings = capture_io do
+      previous, $VERBOSE = $VERBOSE, true
+      begin
+        stub_provider(agent, response: "second")
+      ensure
+        $VERBOSE = previous
+      end
+    end
+    assert_equal "", warnings, "re-stubbing provider_instance on one agent must not warn"
     agent.complete
     assert_empty agent.last_tool_call_results,
       "last_tool_call_results must be reset to [] at the start of the second complete call"

@@ -123,6 +123,36 @@ class ActiveAIEvalComparisonTest < ActiveSupport::TestCase
     assert_match(/RefundEval: early\s+4\/5 \(80%\)\s+-\z/, lines[4])
   end
 
+  test "a run the provider never answered is shown apart and left out of the percentage" do
+    card = ActiveAI::Eval::Scorecard.new
+    a = Variant.new(provider: :anthropic, model: "haiku", version: nil)
+    b = Variant.new(provider: :openai, model: nil, version: nil)
+    card.add(eval: "E: one", variant: a, passed: 4, runs: 5, no_answer: 1)
+    card.add(eval: "E: one", variant: b, passed: 0, runs: 5, no_answer: 5)
+
+    row = card.to_s.lines.map(&:rstrip).last
+    assert_match(/E: one\s+4\/4 \(100%\) \+1 no answer\s+no answer\z/, row)
+  end
+
+  test "in a comparison a provider error counts as no answer for that variant, not as a failed run" do
+    ProviderAgent.calls = []
+    failing = Class.new(ProviderAgent) { def generate = raise(ActiveAI::ProviderError.new("401", status: 401)) }
+    ActiveAI::Eval.variants = [ Variant.new(provider: :good, model: nil, version: "bad_key"), Variant.new(provider: :good, model: nil, version: "ok") ]
+    record_path = @record_path
+    klass = Class.new(ActiveAI::Eval) do
+      agent_versions "bad_key" => failing, "ok" => ProviderAgent
+      self.record_path = record_path
+      eval("case", runs: 2) { assert_contains ask(message: "hi"), "ok" }
+    end
+    @created << klass
+    klass.new("test_eval_case").run
+
+    bad, good = ActiveAI::Eval.scorecard.entries
+    assert_equal [ 0, 2, 2 ], [ bad.passed, bad.runs, bad.no_answer ]
+    assert_equal [ 2, 2, 0 ], [ good.passed, good.runs, good.no_answer ]
+    assert_match(/no answer\s+2\/2 \(100%\)/, ActiveAI::Eval.scorecard.to_s)
+  end
+
   test "Plan multiplies the calls by the variants, finds missing keys per provider, and missing versions per class" do
     klass = Class.new(ActiveAI::Eval) { def self.name = "RefundEval" }
     klass.agent_versions "v1" => ProviderAgent
@@ -198,7 +228,7 @@ class ActiveAIEvalComparisonTest < ActiveSupport::TestCase
     output, status = run_task("RUN" => "1", "VERSIONS" => "v1", "EVAL_PROVIDER" => "scripted")
 
     assert status.success?, output
-    assert_match "scripted/claude-haiku-5-5 v1", output
+    assert_match "scripted/default v1", output, "a provider override with no EVAL_MODEL asks for the agent's own default model"
     assert_match(/4\/4 \(100%\)/, output)
   end
 

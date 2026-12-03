@@ -38,14 +38,18 @@ module ActiveAI
     class_attribute :_pass_rate, default: 0.8
     class_attribute :_evals, default: []
     class_attribute :_versions, default: {}
+    class_attribute :_agent
 
     class << self
       def live? = ENV["RUN"] == "1"
-      def runs(count) = (self._runs = count)
-      def pass_rate(rate) = (self._pass_rate = rate)
-      def agent(klass = nil) = klass ? (@agent_class = klass) : @agent_class
-      def run_provider = (ENV["EVAL_PROVIDER"] || "anthropic").to_sym
-      def run_model = ENV["EVAL_MODEL"] || "claude-haiku-5-5"
+      def runs(count) = (self._runs = checked_runs(count))
+      def pass_rate(rate) = (self._pass_rate = checked_pass_rate(rate))
+      def agent(klass = nil) = klass ? (self._agent = klass) : _agent
+      def run_provider = (ENV["EVAL_PROVIDER"].presence || "anthropic").to_sym
+
+      # EVAL_MODEL, else the cheap default, but only while the provider is the default too: a model name belongs to one provider,
+      # so with EVAL_PROVIDER set and no EVAL_MODEL the model is nil, which means the agent's own default for that provider.
+      def run_model = ENV["EVAL_MODEL"].presence || (ENV["EVAL_PROVIDER"].present? ? nil : "claude-haiku-5-5")
 
       attr_writer :record_path
 
@@ -71,7 +75,8 @@ module ActiveAI
 
       # One eval = one Minitest test. The block runs `runs` times; each run is scored on its own.
       def eval(name, runs: nil, pass_rate: nil, &block)
-        count, threshold = runs || _runs, pass_rate || _pass_rate
+        count = runs ? checked_runs(runs) : _runs
+        threshold = pass_rate ? checked_pass_rate(pass_rate) : _pass_rate
         test = "test_eval_#{name.parameterize(separator: '_')}"
         self._evals = _evals + [ { name: name, test: test, runs: count, pass_rate: threshold } ]
         define_method(test) do
@@ -79,12 +84,32 @@ module ActiveAI
           next compare(name, count, ActiveAI::Eval.variants, &block) if ActiveAI::Eval.variants
 
           results = Array.new(count) { |index| score_one(index + 1, &block) }
-          passed = results.count { |result| result[:passed] }
           record(name, results)
+          no_answer = results.select { |result| result[:no_answer] }
+          passed = results.count { |result| result[:passed] }
+          answered = count - no_answer.size
+
+          # A provider that did not answer says nothing about the prompt, so it is never read as a pass rate: the eval fails, loudly,
+          # and says why.
+          flunk "#{name}: PROVIDER ERROR, not a prompt result. #{no_answer.size} of #{count} runs got no answer (#{passed}/#{answered} of the answered runs passed).\n" +
+                no_answer.map { |r| "  run #{r[:run]}: #{r[:why]}" }.join("\n") if no_answer.any?
+
           assert_operator passed.fdiv(count), :>=, threshold,
             "#{name}: #{passed}/#{count} runs passed (needs #{(threshold * 100).round}%)\n" +
             results.reject { |r| r[:passed] }.map { |r| "  run #{r[:run]}: #{r[:why]}" }.join("\n")
         end
+      end
+
+      private
+
+      def checked_runs(count)
+        return count if count.is_a?(Integer) && count >= 1
+        raise ArgumentError, "runs must be a whole number, 1 or more (got #{count.inspect})"
+      end
+
+      def checked_pass_rate(rate)
+        return rate if rate.is_a?(Numeric) && rate.between?(0, 1)
+        raise ArgumentError, "pass_rate must be between 0 and 1, where 0.8 means 80% (got #{rate.inspect})"
       end
     end
 
@@ -128,7 +153,9 @@ module ActiveAI
       variants.each do |variant|
         @variant = variant
         results = Array.new(count) { |index| score_one(index + 1, &block) }
-        ActiveAI::Eval.scorecard.add(eval: "#{self.class.name || 'anonymous'}: #{name}", variant: variant, passed: results.count { |r| r[:passed] }, runs: count)
+        no_answer = results.count { |r| r[:no_answer] }
+        ActiveAI::Eval.scorecard.add(eval: "#{self.class.name || 'anonymous'}: #{name}", variant: variant, passed: results.count { |r| r[:passed] },
+                                     runs: count, no_answer: no_answer)
         record(name, results, variant)
       end
       pass
@@ -136,11 +163,15 @@ module ActiveAI
       @variant = nil
     end
 
-    # One run: a failed assertion or a provider error is a failed run, never a crash of the whole eval.
+    # One run. A failed assertion, or an answer the agent could not use (cut off, not valid structure), is a failed run. A provider
+    # that gave no answer at all (a bad key, an outage, a timeout) is a run with `no_answer: true`: it is not a prompt failure, so
+    # it is kept apart from the pass rate. Neither crashes the whole eval.
     def score_one(run, &block)
       @last_text = nil
       instance_exec(&block)
       { run: run, passed: true, why: nil, text: @last_text.to_s[0, 600] }
+    rescue ActiveAI::ProviderError, Timeout::Error => failure
+      { run: run, passed: false, no_answer: true, why: "#{failure.class.name}: #{failure.message}".gsub(/\s+/, " ")[0, 300], text: @last_text.to_s[0, 600] }
     rescue Minitest::Assertion, ActiveAI::Error => failure
       { run: run, passed: false, why: failure.message.gsub(/\s+/, " ")[0, 300], text: @last_text.to_s[0, 6000] }
     end

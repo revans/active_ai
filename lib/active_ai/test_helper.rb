@@ -28,6 +28,9 @@ module ActiveAI
     # Only affects the stubbed instance, not the class.
     def stub_provider(agent, response: "", tool_calls: [])
       call_count = 0
+      # Stubbing the same agent twice replaces the first stub: remove it first so Ruby does not warn about a redefined method.
+      singleton = agent.singleton_class
+      singleton.send(:remove_method, :provider_instance) if singleton.method_defined?(:provider_instance, false) || singleton.private_method_defined?(:provider_instance, false)
       agent.define_singleton_method(:provider_instance) do
         call_count += 1
         prov = Object.new

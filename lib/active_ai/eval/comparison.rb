@@ -22,20 +22,27 @@ module ActiveAI
 
   # What a comparison found: for each eval and variant, how many runs passed. Printed as one table, evals down, variants across.
   class Eval::Scorecard
-    Entry = Data.define(:eval, :variant, :passed, :runs)
+    Entry = Data.define(:eval, :variant, :passed, :runs, :no_answer)
 
     attr_reader :entries
 
     def initialize = @entries = []
 
-    def add(eval:, variant:, passed:, runs:) = (@entries << Entry.new(eval: eval, variant: variant, passed: passed, runs: runs))
+    # `runs` is every run made; `no_answer` is how many of them the provider never answered (a provider error says nothing about
+    # the prompt, so those runs are shown apart and left out of the percentage).
+    def add(eval:, variant:, passed:, runs:, no_answer: 0) = (@entries << Entry.new(eval: eval, variant: variant, passed: passed, runs: runs, no_answer: no_answer))
     def empty? = entries.empty?
 
     def to_s
       variants = entries.map(&:variant).uniq
       rows = entries.group_by(&:eval)
       width = [ rows.keys.map(&:length).max.to_i, 4 ].max
-      cell = ->(entry) { entry ? "#{entry.passed}/#{entry.runs} (#{(entry.passed * 100.0 / entry.runs).round}%)" : "-" }
+      cell = lambda do |entry|
+        next "-" unless entry
+        answered = entry.runs - entry.no_answer
+        score = answered.zero? ? "no answer" : "#{entry.passed}/#{answered} (#{(entry.passed * 100.0 / answered).round}%)"
+        entry.no_answer.positive? && answered.positive? ? "#{score} +#{entry.no_answer} no answer" : score
+      end
       widths = variants.map { |variant| [ variant.label.length, *rows.values.map { |group| cell.(group.find { |e| e.variant == variant }).length } ].max }
 
       lines = [ "Comparison: runs that passed, per variant", "" ]
