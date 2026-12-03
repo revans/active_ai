@@ -337,6 +337,12 @@ before committing them.
 
 ---
 
+## Evals against a real model
+
+The tests above never call a model. To check how a prompt does on a real one, several times over, write an eval: see the [evals guide](evals.md). `bin/rails ai:test` runs the free tests in `test/ai/`; `bin/rails ai:eval` plans and runs the evals.
+
+---
+
 ## Comparing providers in your own app
 
 `rails generate active_ai:evaluation` scaffolds a harness (`bin/rails ai:compare`) that runs your own scenarios through

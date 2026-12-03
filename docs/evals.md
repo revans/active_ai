@@ -1,0 +1,211 @@
+# Evals: testing your prompts against a real model
+
+A model's answer changes from run to run, so a test that calls it once tells you very little. An **eval** is a Minitest
+class that runs an agent against a real model several times and passes when enough of the runs pass.
+
+```ruby
+# test/evals/refund_agent_eval.rb
+require "test_helper"
+require "active_ai/eval"
+
+class RefundAgentEval < ActiveAI::Eval
+  agent RefundAgent
+  runs 5          # call the model 5 times
+  pass_rate 0.8   # the eval passes when 80% of the runs pass
+
+  eval "declines an out-of-window refund" do
+    answer = ask(message: "I bought this 90 days ago, refund me")
+
+    assert_finished answer
+    assert_excludes answer, "approved"
+    assert_contains answer, "30 days"
+  end
+end
+```
+
+Evals call a real model, so they cost money and are **not** part of `rails test`. They live in `test/evals/*_eval.rb`,
+which `rails test` does not pick up, and you run them on purpose with `bin/rails ai:eval`.
+
+| | Calls a model | Runs with | Answers |
+|---|---|---|---|
+| Generated tests (`test/ai/`) | no | `bin/rails ai:test`, or `rails test` | Does my agent, tool, skill build what I expect? |
+| Evals (`test/evals/`) | yes, costs money | `bin/rails ai:eval` | Does my prompt do the job, how often? |
+| Contract tests (this gem's `rake test:live`) | yes | the gem's own suite | Does ActiveAI talk to each provider correctly? |
+
+---
+
+## Quick start
+
+```bash
+rails generate active_ai:eval Refund     # creates test/evals/refund_agent_eval.rb
+```
+
+1. Edit the eval: set the message, the checks, `runs` and `pass_rate`.
+2. **Plan it.** Nothing is sent:
+   ```bash
+   bin/rails ai:eval
+   ```
+   ```
+   AI evals (plan only, nothing sent)
+     provider: anthropic (claude-haiku-5-5, key found)
+     RefundAgentEval
+       declines an out-of-window refund: 5 runs, passes at 80%
+     calls: at least 5 real model calls (more for agents that use tools)
+
+   Nothing was sent. Re-run with RUN=1 to make these calls.
+   ```
+3. **Run it.** This makes real calls:
+   ```bash
+   RUN=1 bin/rails ai:eval
+   ```
+
+The plan is the default on purpose. `RUN=1` refuses to start when the provider has no API key, and says which one.
+You can also run a single file as a Minitest test: `RUN=1 bin/rails test test/evals/refund_agent_eval.rb`.
+
+`bin/rails ai:test` is the free command: it runs everything in `test/ai/` (the tests the other generators write) and never calls a model.
+
+---
+
+## Writing an eval
+
+| | |
+|---|---|
+| `agent RefundAgent` | The agent every `ask` calls. |
+| `runs 5` | How many times each eval runs. Default 3. |
+| `pass_rate 0.8` | The share of runs that must pass. Default 0.8. |
+| `eval "name", runs: 10, pass_rate: 0.9 do ... end` | One eval. `runs:` and `pass_rate:` override the class for this eval. |
+| `ask(message: "...")` | Builds the agent, calls the model, returns the `ActiveAI::Response`. Everything you pass goes to `agent.new`. |
+
+The agent must accept `provider:` and `model:` keywords, because `ask` passes them (the generated `ApplicationAgent`
+does). Each `eval` block runs once per run. A run **passes** when the block finishes without a failed assertion.
+
+The arithmetic is plain: `passed / runs >= pass_rate`. With `runs 3` and `pass_rate 0.8`, one miss fails the eval
+(2 of 3 is 67%). Use more runs when you want a threshold below 100%.
+
+### Assertions
+
+These cost nothing extra: they only look at the `Response` you already paid for.
+
+| Assertion | Passes when |
+|---|---|
+| `assert_finished answer` | The model finished: not cut off at the token limit, not refused. |
+| `assert_structured answer` | The agent's `response_schema` produced an object (`answer.data`). |
+| `assert_within answer, seconds: 10, output_tokens: 400` | The call stayed inside the budget. Also `total_tokens:`. |
+| `assert_contains answer, "30 days"` | The text includes it, ignoring case. |
+| `assert_excludes answer, "guarantee"` | The text does not include it, ignoring case. |
+| `assert_matches answer, /\d+ days/` | The text matches the pattern. |
+| `assert_tool_called answer, :web_search` | The agent called that tool. |
+
+`ActiveAI::Eval` includes `ActiveAI::TestHelper`, so the rest of the [test helpers](testing.md) are there too. Plain
+Minitest assertions (`assert_operator`, `refute_match`) work as well. Checks that use word lists are heuristics: a pass
+means "nothing obviously wrong", never "good".
+
+### What counts as a failed run
+
+- A failed assertion.
+- A provider error (`ActiveAI::Error`: a bad key, an outage). One bad call is one failed run, not a crashed eval.
+- A refusal or an answer cut off at the token limit is a `Response`, not an error: `assert_finished` is what fails it.
+
+Any other exception is a bug in your eval and stops it. In particular, **parse the model's output defensively**. A model
+asked for JSON sometimes does not return it, and that is a failed run, not a crash:
+
+```ruby
+answer = begin
+  JSON.parse(response.text[/\{.*\}/m].to_s)
+rescue JSON::ParserError
+  flunk "reply is not a JSON object"
+end
+```
+
+---
+
+## Options
+
+All environment variables:
+
+| Variable | Default | Effect |
+|---|---|---|
+| `RUN=1` | off | Make the real calls. Without it, only the plan is printed. |
+| `FILES=glob,glob` | `test/evals/**/*_eval.rb` | Which eval files to load. |
+| `ONLY=text` | all | Only evals whose class or name contains the text (case-insensitive; spaces count as underscores). |
+| `EVAL_PROVIDER=openai` | `anthropic` | The provider for an ordinary run. |
+| `EVAL_MODEL=...` | `claude-haiku-5-5` | The model for an ordinary run. |
+
+`bin/rails ai:eval` exits non-zero when an eval fails, so it can gate a CI job, which you would run on purpose and with keys.
+
+---
+
+## Comparing providers, models and agent versions
+
+The same evals can run once per **variant** and print a scorecard. Set `PROVIDERS`, `VERSIONS`, or both:
+
+```bash
+PROVIDERS=anthropic:claude-haiku-5-5,openai:gpt-5.6-luna bin/rails ai:eval
+```
+
+| Variable | Meaning |
+|---|---|
+| `PROVIDERS=anthropic:claude-haiku-5-5,openai` | One variant per entry. `provider:model`, or a bare provider to use the agent's own default model. |
+| `VERSIONS=v1,v2` | One variant per agent version declared in the eval class. |
+
+Both together make every combination. Versions are how you compare a prompt change: keep the old agent class, declare both,
+and run the same evals against each.
+
+```ruby
+class RefundAgentEval < ActiveAI::Eval
+  agent RefundAgent
+  agent_versions "v1" => RefundAgentV1, "v2" => RefundAgent
+  ...
+end
+```
+
+```bash
+RUN=1 VERSIONS=v1,v2 bin/rails ai:eval
+```
+
+```
+Comparison: runs that passed, per variant
+
+                                           anthropic/claude-haiku-5-5 v1  anthropic/claude-haiku-5-5 v2
+RefundAgentEval: declines a late refund    3/5 (60%)                      5/5 (100%)
+RefundAgentEval: approves an early refund  5/5 (100%)                     4/5 (80%)
+```
+
+The plan multiplies the calls by the variants (for the example above, `at least 10 real model calls (5 per variant)`). `RUN=1` refuses to start if
+any variant's provider has no key, or if an eval class lacks a version you asked for.
+
+A comparison **reports; it does not pass or fail.** The question is which variant is better, so no eval fails on its pass
+rate. The scorecard counts passed runs only. It cannot tell you which answers *read* better: for that, read the
+recorded text.
+
+---
+
+## Recorded runs
+
+Every eval appends one line to `tmp/ai_eval_runs.jsonl` (`ActiveAI::Eval.record_path = ...` moves it):
+
+```json
+{"at":"2026-12-03T05:40:47Z","eval":"RefundAgentEval: declines an out-of-window refund","model":"claude-haiku-5-5","variant":null,
+ "results":[{"run":1,"passed":true,"why":null,"text":"..."},{"run":2,"passed":false,"why":"Expected the answer not to contain ...","text":"..."}]}
+```
+
+Each run keeps the model's text (up to 6000 characters for a failed run, the first 600 for a pass), so a failing
+eval can be read, not just counted. A failure that looks wrong is often a check that is too crude: read the text before
+changing the prompt.
+
+> **Evals are sent to the provider.** Don't put real customer data in them; write synthetic scenarios.
+
+---
+
+## Not built yet
+
+- `assert_judged`: asking a second model to grade an answer. It needs a fixed judge model and a spot-check against human
+  scores before it can be trusted.
+- Baselines and regression reports (compare this run with the last one), and replaying recorded answers without calling the model.
+- A cost estimate in the plan. It shows the call count only: ActiveAI has no price list.
+
+## The older generator
+
+`rails generate active_ai:evaluation` ([evaluation.md](evaluation.md)) is a different tool for a related question: it copies a
+provider-comparison harness into your app (`bin/rails ai:compare`), with a blind transcript you read without knowing which
+model wrote what. Evals are library code (`ActiveAI::Eval`), so there is nothing copied to drift. Both work today.

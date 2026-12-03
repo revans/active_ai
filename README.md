@@ -89,6 +89,7 @@ end
 | Skills | Behavioral instruction blocks | [docs/skills.md](docs/skills.md) |
 | Output limit | `max_tokens 700` or `max_tokens :unlimited` in an agent; one setting, each provider's own parameter | [docs/agents.md](docs/agents.md#max_tokens) |
 | Response envelope | `generate` returns one JSON shape for every provider: finish reason, served model, usage, latency | [docs/response.md](docs/response.md) |
+| Evals | `rails g active_ai:eval` writes an eval; `bin/rails ai:eval` plans it, `RUN=1` runs it N times against a real model; compare providers and agent versions | [docs/evals.md](docs/evals.md) |
 | Provider comparison | `rails g active_ai:evaluation` scaffolds `bin/rails ai:compare` | [docs/evaluation.md](docs/evaluation.md) |
 | Structured output | `response_schema` + `complete_structured`, `provider_options` | [docs/agents.md](docs/agents.md) |
 | Tools | Custom executable functions | [docs/tools.md](docs/tools.md) |
