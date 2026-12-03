@@ -52,6 +52,14 @@ module ActiveAI
       # (exactly as the provider said), and any refusal text. nil until a call has been made.
       attr_reader :last_model, :last_raw_finish_reason, :last_refusal
 
+      # What the provider sent back for the last call, exactly as it arrived (JSON-compatible: a Hash, or for a stream the Array of
+      # chunks), or nil when raw capture is off (see ActiveAI.capture_raw). Only what that call returned: never the request, never
+      # earlier turns. A custom provider need not define it.
+      attr_reader :last_raw
+
+      # Yields only when raw capture is on, so nothing is copied when nobody asked for it.
+      def captured_raw = (yield if ActiveAI.capture_raw?)
+
       # Why the last call stopped, in the unified vocabulary. A refusal always wins.
       def last_finish_reason
         return :refused if last_refusal.present?

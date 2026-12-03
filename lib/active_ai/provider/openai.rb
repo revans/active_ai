@@ -59,8 +59,9 @@ module ActiveAI
         @last_tool_calls        = []
         @last_assistant_content = []
         @last_text              = ""
-        @last_model = @last_raw_finish_reason = @last_refusal = nil
+        @last_model = @last_raw_finish_reason = @last_refusal = @last_raw = nil
         response    = client.chat(parameters: build_params(canonical))
+        @last_raw   = captured_raw { response }
         @last_usage = extract_usage_from_response(response)
         @last_model             = response["model"]
         @last_raw_finish_reason = response.dig("choices", 0, "finish_reason")
@@ -77,9 +78,10 @@ module ActiveAI
         @last_model = @last_raw_finish_reason = @last_refusal = nil
         accumulator = {}
         @tool_progress = canonical[:tool_progress]
+        @last_raw = ActiveAI.capture_raw? ? [] : nil # filled as chunks arrive, so a stream that breaks keeps what came before
 
         params = build_params(canonical).merge(
-          stream:         proc { |chunk, _| handle_chunk(chunk, accumulator, &block) },
+          stream:         proc { |chunk, _| @last_raw&.push(chunk); handle_chunk(chunk, accumulator, &block) },
           stream_options: { include_usage: true }
         )
 

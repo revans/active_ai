@@ -86,6 +86,24 @@ module ActiveAI
       @config ||= Configuration.load_from_file
     end
 
+    # Raw capture: keep what the provider sent back, untouched, on Response#raw (one entry per turn). Off by default, because it is a
+    # second copy of every answer and most callers never read it. Evals turn it on. Turn it on for everything with
+    # `ActiveAI.capture_raw = true`, or for a block with `ActiveAI.capturing_raw { ... }` (this thread or fiber only).
+    attr_writer :capture_raw
+
+    def capture_raw?
+      scoped = Thread.current[:active_ai_capture_raw]
+      scoped.nil? ? !!@capture_raw : scoped
+    end
+
+    def capturing_raw(on = true)
+      previous = Thread.current[:active_ai_capture_raw]
+      Thread.current[:active_ai_capture_raw] = on
+      yield
+    ensure
+      Thread.current[:active_ai_capture_raw] = previous
+    end
+
     # Global registry of classes that declared a description. Keyed by class name.
     # Classes self-register by calling the description() DSL.
     def registry

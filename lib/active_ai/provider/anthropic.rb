@@ -58,10 +58,11 @@ module ActiveAI
 
       def call(canonical)
         params   = build_anthropic_params(canonical)
-        @last_model = @last_raw_finish_reason = @last_refusal = nil
+        @last_model = @last_raw_finish_reason = @last_refusal = @last_raw = nil
         response = client.messages.create(**params)
         @last_usage             = extract_usage(response)
         record_facts(response)
+        @last_raw               = captured_raw { raw_message(response) }
         @last_tool_calls        = []
         @last_assistant_content = []
         response.content.first.text
@@ -74,7 +75,7 @@ module ActiveAI
         @last_tool_calls        = []
         @last_assistant_content = []
         params             = build_anthropic_params(canonical)
-        @last_model = @last_raw_finish_reason = @last_refusal = nil
+        @last_model = @last_raw_finish_reason = @last_refusal = @last_raw = nil
         message_stream     = client.messages.stream(**params)
         if canonical[:tool_progress]
           each_progress_event(message_stream) { |event| yield event }
@@ -84,6 +85,7 @@ module ActiveAI
         accumulated_message         = message_stream.accumulated_message
         @last_usage             = extract_usage(accumulated_message)
         record_facts(accumulated_message)
+        @last_raw               = captured_raw { raw_message(accumulated_message) }
         @last_tool_calls        = extract_tool_calls(accumulated_message)
         @last_assistant_content = extract_assistant_content(accumulated_message)
       rescue ::Anthropic::Errors::Error => provider_error
@@ -290,6 +292,9 @@ module ActiveAI
         @last_model             = safe_field(message, :model)&.to_s
         @last_raw_finish_reason = safe_field(message, :stop_reason)&.to_s
       end
+
+      # The whole message as plain JSON data, with every field the API sent, including ones this gem has never heard of.
+      def raw_message(message) = JSON.parse(JSON.generate(message))
 
       def safe_field(obj, method)
         obj.respond_to?(method) ? obj.public_send(method) : nil

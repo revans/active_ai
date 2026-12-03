@@ -12,16 +12,18 @@ module ActiveAI
   #   response.start_time        # when the run started: a UTC Time, to the millisecond, set by ActiveAI
   #   response.end_time          # when the run ended; as_json renders both as ISO 8601 with milliseconds
   #   response.turn_log          # what the model said and asked for in each turn, in order (text is every turn's text joined)
+  #   response.raw               # what the provider sent back, untouched, one entry per turn: [] unless ActiveAI.capture_raw is on.
+  #                              # Only replies, never the request or earlier turns. Not in as_json: it is a second copy of the answer.
   #
   # A truncated or refused answer is a Response, not an exception: the model did answer, and the caller
   # decides what to do. Exceptions (ProviderError) are for the failure to get an answer at all.
   Response = Data.define(
     :text, :data, :data_error, :provider, :requested_model, :model,
     :finish_reason, :raw_finish_reason, :refusal, :usage, :turns,
-    :request_id, :tool_calls, :latency, :start_time, :end_time, :turn_log, :run_id
+    :request_id, :tool_calls, :latency, :start_time, :end_time, :turn_log, :run_id, :raw
   ) do
     # turn_log is optional so a Response built before it existed (a test double, a stored one) still loads.
-    def initialize(turn_log: [], run_id: nil, **fields) = super(turn_log: turn_log, run_id: run_id, **fields)
+    def initialize(turn_log: [], run_id: nil, raw: [], **fields) = super(turn_log: turn_log, run_id: run_id, raw: raw, **fields)
 
     def complete? = finish_reason == :complete
     def truncated? = finish_reason == :truncated
@@ -31,7 +33,7 @@ module ActiveAI
     # Plain JSON-friendly Hash (symbols become strings), for storing or logging. start_time and end_time are always
     # ISO 8601 UTC with exactly three fractional digits ("2026-10-22T19:47:12.345Z"), whatever precision the host
     # app has configured for JSON time encoding.
-    def as_json(*) = to_h.merge(start_time: start_time&.round(3)&.iso8601(3), end_time: end_time&.round(3)&.iso8601(3)).as_json
+    def as_json(*) = to_h.except(:raw).merge(start_time: start_time&.round(3)&.iso8601(3), end_time: end_time&.round(3)&.iso8601(3)).as_json
   end
 
   # The unified vocabulary for why a model stopped. Each provider maps its own words onto these.

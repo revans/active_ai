@@ -25,9 +25,10 @@ module ActiveAI
         @last_assistant_content = []
         accumulator = {}
         @tool_progress = canonical[:tool_progress]
+        @last_raw = ActiveAI.capture_raw? ? [] : nil
 
         params = build_params(canonical).merge(
-          stream: proc { |chunk, _| handle_chunk(chunk, accumulator, &block) }
+          stream: proc { |chunk, _| @last_raw&.push(chunk); handle_chunk(chunk, accumulator, &block) }
           # stream_options intentionally omitted — xAI includes usage per-chunk
         )
 

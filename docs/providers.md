@@ -153,6 +153,7 @@ After registration, `provider :gemini` works in any agent class.
 | `last_tool_calls` | No | Tool calls extracted from the last response; base returns `[]` |
 | `last_usage` | No | Token usage hash from the last call; base returns `nil` |
 | `last_assistant_content` | No | Raw assistant content array from the last turn; base returns `[]` |
+| `last_raw` | No | What the provider sent back for the last call, untouched (a Hash, or an Array of chunks), when `ActiveAI.capture_raw?` is true; else `nil`. Only that reply, never the request. See [`Response#raw`](response.md#raw). |
 | `format_assistant_turn(content, tool_calls)` | No | Formats the assistant message to append to history before the tool result. **Must override if your provider uses a different wire format for tool calls.** Default is Anthropic format (content array). OpenAI requires `{ role: "assistant", content: nil, tool_calls: [...] }`. |
 | `format_tool_result_messages(tool_results)` | No | Formats tool results as messages to append to history. **Must override if your provider expects a different structure.** Default bundles all results in one `role: "user"` message (Anthropic). OpenAI requires one `role: "tool"` message per result. |
 

@@ -76,6 +76,7 @@ symbols become strings, and it is ready to store or log. (In Ruby, `response.fin
 | `tool_calls` | array | no (may be `[]`) | Each entry is `{ "id", "name", "result" }`: the tool's *result*, not its input. |
 | `run_id` | string | **yes** | ActiveAI's own id for the run, minted before anything is sent. Every event and log line of the run carries it. See [instrumentation](instrumentation.md#tying-prompts-answers-and-logs-together). |
 | `turn_log` | array | no (may be `[]`) | One entry per provider call, oldest first: what the model said and asked for. See [`turn_log`](#turn_log). |
+| `raw` | array | no (`[]` unless capture is on) | What the provider sent back, untouched, one entry per turn. **Not part of `as_json`.** See [`raw`](#raw). |
 | `latency` | number | no | Seconds the run took, rounded to milliseconds. Measured with a monotonic clock. |
 | `start_time` | string | no | When the run started. ISO 8601 UTC with exactly three fractional digits, e.g. `2026-10-22T19:40:57.278Z`. |
 | `end_time` | string | no | When the run ended, same format. |
@@ -125,6 +126,27 @@ apart, so an app can save every word the model said without guessing where to cu
 
 The same entries are published as they happen by the [`agent_turn.active_ai`](instrumentation.md#agent_turnactive_ai)
 event, and `agent.turn_log` returns them even when the run raised, so a failure never loses what was already said.
+
+### `raw`
+
+`response.raw` is what the provider actually sent back, so you can see every field it returned, including ones ActiveAI does not
+read. It is **off by default**: it is a second copy of every answer, and most callers never look at it.
+
+```ruby
+ActiveAI.capture_raw = true                       # for every call
+ActiveAI.capturing_raw { agent.generate }         # for one block (this thread or fiber)
+response.raw                                      # one entry per turn, oldest first
+```
+
+| Provider | Each entry is |
+|---|---|
+| Anthropic | The message the API returned, as a Hash: `content`, `usage`, `stop_reason`, and any field the SDK does not know about. |
+| OpenAI, xAI | For a stream, the Array of chunks, in order (each repeats small fields such as `id` and `model`). For a blocking call, the response Hash. |
+| A custom provider | `provider.last_raw` if it defines one, else `nil`. |
+
+An entry holds only that turn's reply: never the request, and never earlier turns (providers are stateless, so a reply does
+not carry the conversation). A turn that breaks off keeps the chunks that had arrived. `raw` is left out of `as_json` so
+anything that stores a `Response` is the size it was.
 
 ### Same shape, different values
 

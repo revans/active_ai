@@ -206,6 +206,7 @@ module ActiveAI
         @last_tool_call_results = []
         @turn_usages = []
         @turn_log = []
+        @raw_turns = []
         @messages_announced = 0
         params   = build_params
         params   = params.merge(tool_progress: true) if tool_progress
@@ -409,6 +410,8 @@ module ActiveAI
       def record_turn(text, tool_calls, usage:, span:, interrupted: false, error: nil)
         provider = @last_provider_instance
         fact = ->(name) { provider.public_send(name) if provider.respond_to?(name) }
+        # What this turn's reply looked like on the wire, kept apart from the turn log: the log is instrumented and may be stored.
+        @raw_turns << fact.(:last_raw) if ActiveAI.capture_raw?
         entry = {
           run_id:        @last_run_id,
           span_id:       span[:span_id],
@@ -499,7 +502,7 @@ module ActiveAI
           model: fact.(:last_model), finish_reason: finish, raw_finish_reason: fact.(:last_raw_finish_reason),
           refusal: fact.(:last_refusal), usage: usage, turns: @turn_usages.to_a.size, request_id: usage&.dig(:provider_request_id),
           tool_calls: last_tool_call_results, latency: latency.round(3), start_time: start_time, end_time: end_time,
-          turn_log: turn_log, run_id: @last_run_id
+          turn_log: turn_log, run_id: @last_run_id, raw: @raw_turns.to_a
         )
       end
 
