@@ -64,6 +64,13 @@ module ActiveAI
       # Set by `rake ai:eval` (PROVIDERS=, VERSIONS=): the variants every eval runs under, or nil for an ordinary run.
       attr_accessor :variants
 
+      # Which fields the providers sent this run (from the raw replies), and the committed baseline they are compared with.
+      def observed = (@observed ||= Eval::Fields::Observed.new)
+      def reset_observed = (@observed = Eval::Fields::Observed.new)
+      attr_writer :baseline_dir
+      def baseline_dir = @baseline_dir || ENV["EVAL_BASELINES"].presence || Rails.root.join("test/ai/baselines")
+      def baseline = Eval::Fields::Baseline.new(baseline_dir)
+
       def scorecard = (@scorecard ||= Eval::Scorecard.new)
       def reset_scorecard = (@scorecard = Eval::Scorecard.new)
 
@@ -134,6 +141,7 @@ module ActiveAI
       response = ActiveAI::Eval.replay? ? replayed(request) : ActiveAI.capturing_raw { agent.generate }
       (@asks ||= []) << { request: request, response: response.as_json, raw: response.raw }
       @last_text = response.text.to_s
+      ActiveAI::Eval.observed.add(response)
       response
     end
 
@@ -233,4 +241,5 @@ end
 
 require "active_ai/eval/comparison"
 require "active_ai/eval/recording"
+require "active_ai/eval/fields"
 require "active_ai/eval/plan"

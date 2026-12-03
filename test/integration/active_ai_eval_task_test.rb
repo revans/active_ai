@@ -125,4 +125,55 @@ class ActiveAIEvalTaskTest < ActiveSupport::TestCase
   ensure
     Minitest::Runnable.runnables.delete(refund) if refund
   end
+
+  # An agent whose reply carries a raw reply, so the task has fields to compare. EXTRA_FIELD adds one the baseline has not seen.
+  RAW_EVAL_FILE = <<~RUBY
+    require "active_ai/eval"
+
+    class RawTaskAgent
+      def initialize(**) = nil
+      def generate
+        reply = { "id" => "m", "usage" => { "input_tokens" => 1 } }
+        reply["service_tier"] = "standard" if ENV["EXTRA_FIELD"]
+        ActiveAI::Response.new(text: "ok", data: nil, data_error: nil, provider: :anthropic, requested_model: "m", model: "m",
+          finish_reason: :complete, raw_finish_reason: "stop", refusal: nil, usage: {}, turns: 1, request_id: "r", tool_calls: [],
+          latency: 0.01, start_time: Time.now, end_time: Time.now, raw: [ reply ])
+      end
+    end
+
+    class RawTaskEval < ActiveAI::Eval
+      agent RawTaskAgent
+      eval("says ok", runs: 1) { assert_contains ask(message: "hi"), "ok" }
+    end
+  RUBY
+
+  test "new fields: no baseline says so, BASELINE=1 records, a new field then fails the task, and REPLAY does not claim to record" do
+    File.write(File.join(@dir, "raw_eval.rb"), RAW_EVAL_FILE)
+    File.delete(File.join(@dir, "task_eval.rb"))
+    env = { "FILES" => File.join(@dir, "raw_eval.rb"), "EVAL_PROVIDER" => "anthropic", "ANTHROPIC_API_KEY" => "x", "RUN" => "1",
+            "EVAL_BASELINES" => File.join(@dir, "baselines"), "EVAL_RECORD" => File.join(@dir, "runs.jsonl") }
+
+    output, status = run_task(env)
+    assert status.success?, output
+    assert_match "no baseline yet", output
+    refute File.exist?(File.join(@dir, "baselines", "shapes.jsonl"))
+
+    output, status = run_task(env.merge("BASELINE" => "1", "NOTE" => "first look"))
+    assert status.success?, output
+    assert_match "Recorded in", output
+    assert_equal 1, File.readlines(File.join(@dir, "baselines", "shapes.jsonl")).size
+
+    output, status = run_task(env)
+    assert status.success?, output
+    assert_match "nothing new", output
+
+    output, status = run_task(env.merge("RUN" => nil, "REPLAY" => "1"))
+    assert status.success?, output
+    refute_match "Each run is recorded in", output, "a replay records nothing"
+
+    output, status = run_task(env.merge("EXTRA_FIELD" => "1"))
+    refute status.success?, "a field the provider never sent must fail the run"
+    assert_match "+ service_tier", output
+    assert_match "BASELINE=1", output
+  end
 end

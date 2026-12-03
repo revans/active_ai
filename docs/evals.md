@@ -131,6 +131,8 @@ All environment variables:
 |---|---|---|
 | `RUN=1` | off | Make the real calls. Without it, only the plan is printed. |
 | `REPLAY=1` | off | Score the newest recording of each eval again, with no model call and no key. See [Replaying](#replaying-recorded-answers). |
+| `BASELINE=1` | off | Record the fields the providers sent in `test/ai/baselines/shapes.jsonl` (`NOTE="why"` adds a reason). See [New fields](#new-fields-from-a-provider). |
+| `EVAL_BASELINES=dir` | `test/ai/baselines` | Where `shapes.jsonl` lives. |
 | `EVAL_RECORD=path` | `tmp/ai_eval_runs.jsonl` | Where runs are recorded and replayed from. |
 | `FILES=glob,glob` | `test/evals/**/*_eval.rb` | Which eval files to load. |
 | `ONLY=text` | all | Only evals whose class or name contains the text (case-insensitive; spaces count as underscores). |
@@ -214,6 +216,32 @@ sent (model, system prompt, messages, tools). If the prompt, model or message ch
 from the recorded one`: the old answers say nothing about the new prompt, so record again with `RUN=1`. An eval with nothing
 recorded is skipped. The fingerprint cannot see a tool whose behavior changed: a replay scores recorded answers, it does not re-run tools.
 
+## New fields from a provider
+
+A model update can start sending data it did not send before. Evals keep the raw reply of every call ([`Response#raw`](response.md#raw)),
+and after a run `bin/rails ai:eval` compares the **shape** of those replies (the key paths, never the values) with a baseline you commit:
+
+```
+Fields the provider sent (shape only, from the raw replies)
+  anthropic claude-haiku-5-5: 22 fields, 2 NEW
+    + service_tier
+    + usage.speed
+  Review the new fields: does your app need them? Then run again with BASELINE=1 (NOTE="why") to record them in test/ai/baselines/shapes.jsonl.
+```
+
+- **The first time** there is no baseline: it lists the field count and says so. `BASELINE=1 bin/rails ai:eval` records it.
+- **After that** a field the provider has never sent fails the task (exit 1) and is named. You decide: does your app need it? If so, read it
+  from `response.raw` or ask for it to be surfaced. Either way, `BASELINE=1 NOTE="billing tier, not needed"` records it, and the next run is quiet.
+- **`shapes.jsonl` is append-only.** A line is added only when a model showed fields the provider had not shown before (or is a model the
+  file has not seen), with what was `added` and your `note`. Commit it: `git log -p test/ai/baselines/shapes.jsonl` is the history of when
+  each field first appeared.
+- **A new model is compared with everything the provider has sent**, so a model that sends more than its predecessors is caught. A model that
+  sends less is not reported: one run may simply not use a feature.
+- Replay checks too, from the recorded `raw`. A recording made before `raw` existed has none and says nothing.
+
+Limits: it sees only fields in the replies your evals happened to get (a tool call shows `tool_use` fields only if an eval makes one), and a reply
+keyed by data (a map of ids) would show one path per key.
+
 > **Evals are sent to the provider.** Don't put real customer data in them; write synthetic scenarios.
 
 ---
@@ -223,7 +251,6 @@ recorded is skipped. The fingerprint cannot see a tool whose behavior changed: a
 - `assert_judged`: asking a second model to grade an answer. It needs a fixed judge model and a spot-check against human
   scores before it can be trusted.
 - Baselines and regression reports (compare this run with the last one).
-- New-field detection: telling you when a model starts sending data the last one did not.
 - A cost estimate in the plan. It shows the call count only: ActiveAI has no price list.
 
 ## The blind-comparison harness

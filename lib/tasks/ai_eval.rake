@@ -17,6 +17,7 @@ namespace :ai do
 
     ActiveAI::Eval.variants = ActiveAI::Eval::Variant.parse(providers: ENV["PROVIDERS"], versions: ENV["VERSIONS"])
     ActiveAI::Eval.reset_scorecard
+    ActiveAI::Eval.reset_observed
     plan = ActiveAI::Eval::Plan.new(ActiveAI::Eval.defined_classes, only: ENV["ONLY"], variants: ActiveAI::Eval.variants)
     puts plan
     abort "\nNo evals matched#{" ONLY=#{plan.only}" if plan.only}." if plan.empty?
@@ -33,7 +34,9 @@ namespace :ai do
     puts
     passed = Minitest.run([ "-v", *(plan.name_filter ? [ "-n", plan.name_filter ] : []) ])
     puts "\n#{ActiveAI::Eval.scorecard}" unless ActiveAI::Eval.scorecard.empty?
-    puts "\nEach run is recorded in #{ActiveAI::Eval.record_path}"
-    exit(1) unless passed
+    puts "\nEach run is recorded in #{ActiveAI::Eval.record_path}" unless ActiveAI::Eval.replay?
+    fields = ActiveAI::Eval::Fields::Review.new(ActiveAI::Eval.observed, ActiveAI::Eval.baseline, record: ENV["BASELINE"] == "1", note: ENV["NOTE"])
+    puts "\n#{fields}" unless fields.empty?
+    exit(1) unless passed && !fields.failed?
   end
 end
