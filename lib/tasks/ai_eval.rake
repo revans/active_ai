@@ -19,6 +19,7 @@ namespace :ai do
     ActiveAI::Eval.reset_scorecard
     ActiveAI::Eval.reset_observed
     ActiveAI::Eval.reset_spent
+    ActiveAI::Eval.reset_measured
     plan = ActiveAI::Eval::Plan.new(ActiveAI::Eval.defined_classes, only: ENV["ONLY"], variants: ActiveAI::Eval.variants)
     puts plan
     abort "\nNo evals matched#{" ONLY=#{plan.only}" if plan.only}." if plan.empty?
@@ -37,8 +38,11 @@ namespace :ai do
     puts "\n#{ActiveAI::Eval.scorecard}" unless ActiveAI::Eval.scorecard.empty?
     puts "\n#{ActiveAI::Eval.spent.to_s(prices: ActiveAI::Eval.prices, replay: ActiveAI::Eval.replay?)}" unless ActiveAI::Eval.spent.empty?
     puts "\nEach run is recorded in #{ActiveAI::Eval.record_path}" unless ActiveAI::Eval.replay?
+    rates = ActiveAI::Eval::Passrates::Review.new(ActiveAI::Eval.measured, ActiveAI::Eval.passrates, record: ENV["BASELINE"] == "1", note: ENV["NOTE"],
+                                                  comparing: ActiveAI::Eval.variants.present?, replaying: ActiveAI::Eval.replay?)
+    puts "\n#{rates}" unless rates.empty?
     fields = ActiveAI::Eval::Fields::Review.new(ActiveAI::Eval.observed, ActiveAI::Eval.baseline, record: ENV["BASELINE"] == "1", note: ENV["NOTE"])
     puts "\n#{fields}" unless fields.empty?
-    exit(1) unless passed && !fields.failed?
+    exit(1) unless passed && !fields.failed? && !rates.failed?
   end
 end

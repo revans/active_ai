@@ -177,4 +177,61 @@ class ActiveAIEvalTaskTest < ActiveSupport::TestCase
     assert_match "+ service_tier", output
     assert_match "BASELINE=1", output
   end
+
+  # An eval whose pass rate we control: with BAD set, 9 of its 10 answers miss. pass_rate 0.0 so only the baseline can fail the task.
+  RATE_EVAL_FILE = <<~RUBY
+    require "active_ai/eval"
+
+    class RateTaskAgent
+      class << self; attr_accessor :asked; end
+      self.asked = 0
+      def initialize(**) = nil
+      def generate
+        self.class.asked += 1
+        text = ENV["BAD"] && self.class.asked > 1 ? "nope" : "ok"
+        ActiveAI::Response.new(text: text, data: nil, data_error: nil, provider: :anthropic, requested_model: "m", model: "m",
+          finish_reason: :complete, raw_finish_reason: "stop", refusal: nil, usage: {}, turns: 1, request_id: "r", tool_calls: [],
+          latency: 0.01, start_time: Time.now, end_time: Time.now)
+      end
+    end
+
+    class RateTaskEval < ActiveAI::Eval
+      agent RateTaskAgent
+      eval("says ok", runs: 10, pass_rate: 0.0) { assert_contains ask(message: "hi"), "ok" }
+    end
+  RUBY
+
+  test "pass rates: record a baseline, a big drop fails the task, accepting it passes, and a replay never records" do
+    File.write(File.join(@dir, "rate_eval.rb"), RATE_EVAL_FILE)
+    File.delete(File.join(@dir, "task_eval.rb"))
+    file = File.join(@dir, "baselines", "passrates.jsonl")
+    env = { "FILES" => File.join(@dir, "rate_eval.rb"), "EVAL_PROVIDER" => "anthropic", "ANTHROPIC_API_KEY" => "x", "RUN" => "1",
+            "EVAL_BASELINES" => File.join(@dir, "baselines"), "EVAL_RECORD" => File.join(@dir, "runs.jsonl") }
+
+    output, status = run_task(env)
+    assert status.success?, output
+    assert_match "no earlier baseline", output
+    refute File.exist?(file)
+
+    output, status = run_task(env.merge("BASELINE" => "1", "NOTE" => "first"))
+    assert status.success?, output
+    assert_equal 1, File.readlines(file).size
+
+    output, status = run_task(env)
+    assert status.success?, output
+    assert_match "within noise at 10 runs", output
+
+    output, status = run_task(env.merge("BAD" => "1"))
+    refute status.success?, "10/10 down to 1/10 is bigger than chance: the task must fail"
+    assert_match "REGRESSION", output
+    assert_equal 1, File.readlines(file).size, "reviewing writes nothing"
+
+    output, status = run_task(env.merge("BAD" => "1", "BASELINE" => "1", "NOTE" => "the new prompt is worse on purpose"))
+    assert status.success?, output
+    assert_equal 2, File.readlines(file).size
+
+    output, status = run_task(env.merge("RUN" => nil, "REPLAY" => "1", "BASELINE" => "1"))
+    assert_match "never recorded", output
+    assert_equal 2, File.readlines(file).size, "a replay is not a new measurement"
+  end
 end

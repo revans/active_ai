@@ -131,8 +131,8 @@ All environment variables:
 |---|---|---|
 | `RUN=1` | off | Make the real calls. Without it, only the plan is printed. |
 | `REPLAY=1` | off | Score the newest recording of each eval again, with no model call and no key. See [Replaying](#replaying-recorded-answers). |
-| `BASELINE=1` | off | Record the fields the providers sent in `test/ai/baselines/shapes.jsonl` (`NOTE="why"` adds a reason). See [New fields](#new-fields-from-a-provider). |
-| `EVAL_BASELINES=dir` | `test/ai/baselines` | Where `shapes.jsonl` lives. |
+| `BASELINE=1` | off | Record this run in `test/ai/baselines/`: the pass rates (`passrates.jsonl`) and the fields the providers sent (`shapes.jsonl`). `NOTE="why"` adds a reason. See [Pass rates over time](#pass-rates-over-time) and [New fields](#new-fields-from-a-provider). A replay is never recorded. |
+| `EVAL_BASELINES=dir` | `test/ai/baselines` | Where `passrates.jsonl` and `shapes.jsonl` live. |
 | `EVAL_PRICES=path` | `test/ai/prices.yml` | Your prices, for the [cost](#cost) lines. |
 | `EVAL_RECORD=path` | `tmp/ai_eval_runs.jsonl` | Where runs are recorded and replayed from. |
 | `FILES=glob,glob` | `test/evals/**/*_eval.rb` | Which eval files to load. |
@@ -217,6 +217,30 @@ sent (model, system prompt, messages, tools). If the prompt, model or message ch
 from the recorded one`: the old answers say nothing about the new prompt, so record again with `RUN=1`. An eval with nothing
 recorded is skipped. The fingerprint cannot see a tool whose behavior changed: a replay scores recorded answers, it does not re-run tools.
 
+## Pass rates over time
+
+A model answers differently each time, so "it passed 3 of 5 last week and 4 of 5 today" is mostly chance. `BASELINE=1 bin/rails ai:eval` appends what each
+eval scored to `test/ai/baselines/passrates.jsonl` (commit it: `git log -p` shows the history), and every run is compared with the line before it:
+
+```
+Pass rates against the last baseline (Fisher's exact test, 5% level)
+  RefundAgentEval: declines a late refund: 3/5 (60%) now, 5/5 (100%) on 2026-12-01: within noise at 5 runs (p=0.444; same request)
+    a drop would register at 1/5 or lower
+  RefundAgentEval: approves an early refund: 1/10 (10%) now, 9/10 (90%) on 2026-12-01: REGRESSION (p=0.001; same request)
+    earlier: 8/10, 9/10
+  "Within noise" means these runs cannot tell the two apart, not that nothing changed. More runs see smaller changes.
+```
+
+- **A change counts only when it is bigger than chance** (Fisher's exact test, exact at small run counts, at the 5% level). `REGRESSION` fails the task
+  (exit 1); an `improvement` is reported; `within noise` is neither.
+- **`within noise` always says how low the result would have had to go to register**, so it is never read as "nothing changed". At 5 runs against 5/5, only 1/5 or
+  lower registers; against 3/3 at 3 runs, nothing can. If you need to see small changes, raise `runs`.
+- **It says whether the request changed** (the prompt, model or message, by fingerprint), so a prompt change is not mistaken for the model drifting, and the reverse.
+- The comparison is with the newest line for the same eval, variant and model. Runs the provider never answered are not scores and are left out.
+- Recording is the decision to accept: `BASELINE=1 NOTE="the new prompt is shorter on purpose"` writes the run, and that run does not fail. A comparison (`PROVIDERS=`/`VERSIONS=`)
+  reports and never fails. A replay is checked against the baseline but never written, because it is not a new measurement.
+- With many evals, one in twenty will cross the 5% line by chance alone. A regression on a single eval is a reason to run it again, not a verdict.
+
 ## Cost
 
 After a run, the task prints the tokens the calls used, per provider and model:
@@ -285,7 +309,6 @@ keyed by data (a map of ids) would show one path per key.
 
 - `assert_judged`: asking a second model to grade an answer. It needs a fixed judge model and a spot-check against human
   scores before it can be trusted.
-- Baselines and regression reports (compare this run with the last one).
 
 ## The blind-comparison harness
 

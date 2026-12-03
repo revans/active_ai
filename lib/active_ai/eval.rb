@@ -84,6 +84,11 @@ module ActiveAI
         end
       end
 
+      # What each eval scored this run, for the pass-rate baseline (test/ai/baselines/passrates.jsonl, next to shapes.jsonl).
+      def measured = (@measured ||= Eval::Passrates::Measured.new)
+      def reset_measured = (@measured = Eval::Passrates::Measured.new)
+      def passrates = Eval::Passrates::Baseline.new(baseline_dir)
+
       def spent = (@spent ||= Eval::Cost::Spent.new)
       def reset_spent = (@spent = Eval::Cost::Spent.new)
 
@@ -211,12 +216,25 @@ module ActiveAI
       unless ActiveAI::Eval.replay?
         results = Array.new(count) { |index| score_one(index + 1, &block) }
         record(name, results, variant)
+        measure(name, results, variant, variant ? variant.model : self.class.run_model)
         return results
       end
 
       recorded = ActiveAI::Eval::Recording.new(self.class.record_path).find(eval: eval_key(name), variant: variant&.label)
       skip "nothing recorded to replay for #{eval_key(name)}#{" under #{variant.label}" if variant} in #{self.class.record_path}" unless recorded
-      recorded["results"].each_with_index.map { |entry, index| score_one(index + 1, replay: entry["asks"] || [], &block) }
+      results = recorded["results"].each_with_index.map { |entry, index| score_one(index + 1, replay: entry["asks"] || [], &block) }
+      measure(name, results, variant, recorded["model"])
+      results
+    end
+
+    # What this eval scored, kept for the pass-rate baseline. A run the provider never answered is not a score.
+    def measure(name, results, variant, model)
+      answered = results.reject { |result| result[:no_answer] }
+      ActiveAI::Eval.measured.add(ActiveAI::Eval::Passrates::Measure.new(
+        eval: eval_key(name), variant: variant&.label, model: model.to_s.presence || "(default)", passed: answered.count { |result| result[:passed] },
+        answered: answered.size, no_answer: results.size - answered.size,
+        requests: results.flat_map { |result| Array(result[:asks]).map { |ask| ask[:request] } }.compact.uniq.sort
+      ))
     end
 
     # The next recorded answer, if the request is still the one that was recorded.
@@ -260,4 +278,5 @@ require "active_ai/eval/comparison"
 require "active_ai/eval/recording"
 require "active_ai/eval/fields"
 require "active_ai/eval/cost"
+require "active_ai/eval/passrates"
 require "active_ai/eval/plan"
