@@ -18,14 +18,14 @@ module ActiveAI
     def empty? = items.empty?
 
     # Each run is at least one call: an agent that loops over tools makes more.
-    def calls = items.sum(&:runs) * (variants&.size || 1)
+    def calls = Eval.replay? ? 0 : items.sum(&:runs) * (variants&.size || 1)
 
     def provider = Eval.run_provider
     def model = Eval.run_model
     def key_found? = missing_keys.empty?
 
     # The providers this run would call that have no key (every variant's provider in a comparison).
-    def missing_keys = (variants ? variants.map(&:provider).uniq : [ provider ]).reject { |name| ActiveAI.config.api_key_for(name).present? }
+    def missing_keys = Eval.replay? ? [] : (variants ? variants.map(&:provider).uniq : [ provider ]).reject { |name| ActiveAI.config.api_key_for(name).present? }
 
     # One message per eval class that lacks an agent version a comparison asks for. A comparison must not run half-compared.
     def missing_versions
@@ -40,7 +40,7 @@ module ActiveAI
     def name_filter = only && "/(?i:#{Regexp.escape(only)})/"
 
     def to_s
-      lines = [ "AI evals (#{Eval.live? ? 'running' : 'plan only, nothing sent'})" ]
+      lines = [ "AI evals (#{Eval.replay? ? 'replaying recorded answers: no model calls' : (Eval.live? ? 'running' : 'plan only, nothing sent')})" ]
       if variants
         lines << "  comparing #{variants.size} #{variants.size == 1 ? "variant" : "variants"}:"
         variants.each { |variant| lines << "    #{variant.label} (key #{ActiveAI.config.api_key_for(variant.provider).present? ? 'found' : 'MISSING'})" }
@@ -51,7 +51,8 @@ module ActiveAI
         lines << "  #{klass.name || 'anonymous'}"
         group.each { |item| lines << "    #{item.name}: #{item.runs} runs, passes at #{(item.pass_rate * 100).round}%" }
       end
-      lines << "  calls: at least #{calls} real model calls#{" (#{items.sum(&:runs)} per variant)" if variants} (more for agents that use tools)"
+      lines << (Eval.replay? ? "  calls: 0 (scoring the newest recording of each eval from #{Eval.record_path})" :
+                "  calls: at least #{calls} real model calls#{" (#{items.sum(&:runs)} per variant)" if variants} (more for agents that use tools)")
       lines.join("\n")
     end
   end

@@ -40,8 +40,16 @@ module ActiveAI
     class_attribute :_versions, default: {}
     class_attribute :_agent
 
+    # A replay that cannot be trusted: the request changed since the recording, or the eval asks differently than it did.
+    # Not a failed run: the recorded answers say nothing about the new prompt, so the replay stops.
+    class ReplayMismatch < StandardError; end
+
     class << self
       def live? = ENV["RUN"] == "1"
+
+      # REPLAY=1 scores the answers an earlier run recorded, with no model call (and no key). It wins over RUN=1.
+      def replay? = ENV["REPLAY"] == "1"
+      def runnable? = live? || replay?
       def runs(count) = (self._runs = checked_runs(count))
       def pass_rate(rate) = (self._pass_rate = checked_pass_rate(rate))
       def agent(klass = nil) = klass ? (self._agent = klass) : _agent
@@ -71,7 +79,8 @@ module ActiveAI
       # Every eval class that has declared at least one `eval`, for the plan and `rake ai:eval`.
       def defined_classes = subclasses.flat_map { |klass| [ klass, *klass.defined_classes ] }.select { |klass| klass._evals.any? }.uniq.sort_by { |klass| klass.name.to_s }
 
-      def record_path = @record_path || Rails.root.join("tmp/ai_eval_runs.jsonl")
+      # Where runs are recorded and replayed from: EVAL_RECORD, else tmp/ai_eval_runs.jsonl under the app.
+      def record_path = @record_path || ENV["EVAL_RECORD"].presence || Rails.root.join("tmp/ai_eval_runs.jsonl")
 
       # One eval = one Minitest test. The block runs `runs` times; each run is scored on its own.
       def eval(name, runs: nil, pass_rate: nil, &block)
@@ -80,11 +89,11 @@ module ActiveAI
         test = "test_eval_#{name.parameterize(separator: '_')}"
         self._evals = _evals + [ { name: name, test: test, runs: count, pass_rate: threshold } ]
         define_method(test) do
-          skip "plan: #{count} real calls (RUN=1 to make them)" unless ActiveAI::Eval.live?
+          skip "plan: #{count} real calls (RUN=1 to make them, or REPLAY=1 to score a recording)" unless ActiveAI::Eval.runnable?
           next compare(name, count, ActiveAI::Eval.variants, &block) if ActiveAI::Eval.variants
 
-          results = Array.new(count) { |index| score_one(index + 1, &block) }
-          record(name, results)
+          results = run_all(name, count, nil, &block)
+          count = results.size
           no_answer = results.select { |result| result[:no_answer] }
           passed = results.count { |result| result[:passed] }
           answered = count - no_answer.size
@@ -115,9 +124,17 @@ module ActiveAI
 
     # Builds the agent with this run's provider and model, calls it, and returns the Response.
     # In a comparison the variant decides the agent version, provider and model.
+    #
+    # Each ask is kept for the record: the request's fingerprint, the Response and what the provider sent back (raw capture is on
+    # for evals). With REPLAY=1 the answer comes from the recording instead and no model is called.
     def ask(**arguments)
       klass, provider, model = @variant ? [ self.class.agent_for(@variant.version), @variant.provider, @variant.model ] : [ self.class.agent, self.class.run_provider, self.class.run_model ]
-      klass.new(**arguments, provider: provider, model: model).generate.tap { |response| @last_text = response.text.to_s }
+      agent = klass.new(**arguments, provider: provider, model: model)
+      request = ActiveAI::Eval::Recording.fingerprint(agent)
+      response = ActiveAI::Eval.replay? ? replayed(request) : ActiveAI.capturing_raw { agent.generate }
+      (@asks ||= []) << { request: request, response: response.as_json, raw: response.raw }
+      @last_text = response.text.to_s
+      response
     end
 
     # Short names for the cheap assertions. The first three are the gem's own Response assertions (ActiveAI::TestHelper).
@@ -152,35 +169,62 @@ module ActiveAI
     def compare(name, count, variants, &block)
       variants.each do |variant|
         @variant = variant
-        results = Array.new(count) { |index| score_one(index + 1, &block) }
+        results = run_all(name, count, variant, &block)
         no_answer = results.count { |r| r[:no_answer] }
-        ActiveAI::Eval.scorecard.add(eval: "#{self.class.name || 'anonymous'}: #{name}", variant: variant, passed: results.count { |r| r[:passed] },
-                                     runs: count, no_answer: no_answer)
-        record(name, results, variant)
+        ActiveAI::Eval.scorecard.add(eval: eval_key(name), variant: variant, passed: results.count { |r| r[:passed] },
+                                     runs: results.size, no_answer: no_answer)
       end
       pass
     ensure
       @variant = nil
     end
 
+    def eval_key(name) = "#{self.class.name || 'anonymous'}: #{name}"
+
+    # The runs of one eval (under one variant): made now and recorded, or, with REPLAY=1, the recorded runs scored again.
+    def run_all(name, count, variant, &block)
+      unless ActiveAI::Eval.replay?
+        results = Array.new(count) { |index| score_one(index + 1, &block) }
+        record(name, results, variant)
+        return results
+      end
+
+      recorded = ActiveAI::Eval::Recording.new(self.class.record_path).find(eval: eval_key(name), variant: variant&.label)
+      skip "nothing recorded to replay for #{eval_key(name)}#{" under #{variant.label}" if variant} in #{self.class.record_path}" unless recorded
+      recorded["results"].each_with_index.map { |entry, index| score_one(index + 1, replay: entry["asks"] || [], &block) }
+    end
+
+    # The next recorded answer, if the request is still the one that was recorded.
+    def replayed(request)
+      entry = @replay_asks&.shift
+      raise ReplayMismatch, "the eval asked more times than the recording has answers for; record again with RUN=1" unless entry
+      if request && entry["request"] && entry["request"] != request
+        raise ReplayMismatch, "the request differs from the recorded one (the prompt, model or message changed since); record again with RUN=1"
+      end
+
+      ActiveAI::Response.from_h(entry["response"].merge("raw" => entry["raw"]))
+    end
+
     # One run. A failed assertion, or an answer the agent could not use (cut off, not valid structure), is a failed run. A provider
     # that gave no answer at all (a bad key, an outage, a timeout) is a run with `no_answer: true`: it is not a prompt failure, so
     # it is kept apart from the pass rate. Neither crashes the whole eval.
-    def score_one(run, &block)
+    def score_one(run, replay: nil, &block)
       @last_text = nil
+      @asks = []
+      @replay_asks = replay&.dup
       instance_exec(&block)
-      { run: run, passed: true, why: nil, text: @last_text.to_s[0, 600] }
+      { run: run, passed: true, why: nil, text: @last_text.to_s[0, 600], asks: @asks }
     rescue ActiveAI::ProviderError, Timeout::Error => failure
-      { run: run, passed: false, no_answer: true, why: "#{failure.class.name}: #{failure.message}".gsub(/\s+/, " ")[0, 300], text: @last_text.to_s[0, 600] }
+      { run: run, passed: false, no_answer: true, why: "#{failure.class.name}: #{failure.message}".gsub(/\s+/, " ")[0, 300], text: @last_text.to_s[0, 600], asks: @asks }
     rescue Minitest::Assertion, ActiveAI::Error => failure
-      { run: run, passed: false, why: failure.message.gsub(/\s+/, " ")[0, 300], text: @last_text.to_s[0, 6000] }
+      { run: run, passed: false, why: failure.message.gsub(/\s+/, " ")[0, 300], text: @last_text.to_s[0, 6000], asks: @asks }
     end
 
     def record(name, results, variant = nil)
       path = self.class.record_path
       FileUtils.mkdir_p(File.dirname(path))
       File.open(path, "a") do |file|
-        file.puts JSON.generate(at: Time.now.utc.iso8601, eval: "#{self.class.name || 'anonymous'}: #{name}",
+        file.puts JSON.generate(at: Time.now.utc.iso8601, eval: eval_key(name),
                                 model: variant ? variant.model : self.class.run_model, variant: variant&.label, results: results)
       end
     end
@@ -188,4 +232,5 @@ module ActiveAI
 end
 
 require "active_ai/eval/comparison"
+require "active_ai/eval/recording"
 require "active_ai/eval/plan"

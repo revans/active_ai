@@ -1,6 +1,6 @@
 namespace :ai do
   desc "Run ActiveAI evals (test/evals/**/*_eval.rb). Plans only unless RUN=1: real calls cost money. " \
-       "Options: FILES=glob,glob  ONLY=text (class or eval name)  EVAL_PROVIDER=openai  EVAL_MODEL=...  " \
+       "REPLAY=1 scores the last recorded answers again with no model call. Options: FILES=glob,glob  ONLY=text (class or eval name)  EVAL_PROVIDER=openai  EVAL_MODEL=...  " \
        "Compare: PROVIDERS=anthropic:claude-haiku-5-5,openai  VERSIONS=v1,v2"
   task eval: :environment do
     require "active_ai/eval"
@@ -22,8 +22,8 @@ namespace :ai do
     abort "\nNo evals matched#{" ONLY=#{plan.only}" if plan.only}." if plan.empty?
     abort "\nNot comparing:\n  #{plan.missing_versions.join("\n  ")}" if plan.missing_versions.any?
 
-    unless ActiveAI::Eval.live?
-      puts "\nNothing was sent. Re-run with RUN=1 to make these calls."
+    unless ActiveAI::Eval.runnable?
+      puts "\nNothing was sent. Re-run with RUN=1 to make these calls, or REPLAY=1 to score the last recording."
       next
     end
 

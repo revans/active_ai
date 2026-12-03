@@ -130,6 +130,8 @@ All environment variables:
 | Variable | Default | Effect |
 |---|---|---|
 | `RUN=1` | off | Make the real calls. Without it, only the plan is printed. |
+| `REPLAY=1` | off | Score the newest recording of each eval again, with no model call and no key. See [Replaying](#replaying-recorded-answers). |
+| `EVAL_RECORD=path` | `tmp/ai_eval_runs.jsonl` | Where runs are recorded and replayed from. |
 | `FILES=glob,glob` | `test/evals/**/*_eval.rb` | Which eval files to load. |
 | `ONLY=text` | all | Only evals whose class or name contains the text (case-insensitive; spaces count as underscores). |
 | `EVAL_PROVIDER=openai` | `anthropic` | The provider for an ordinary run. |
@@ -194,8 +196,23 @@ Every eval appends one line to `tmp/ai_eval_runs.jsonl` (`ActiveAI::Eval.record_
 ```
 
 Each run keeps the model's text (up to 6000 characters for a failed run, the first 600 for a pass), so a failing
-eval can be read, not just counted. A failure that looks wrong is often a check that is too crude: read the text before
+eval can be read, not just counted. It also keeps `asks`: one entry per `ask`, holding the `request` fingerprint, the whole
+`response` (`Response#as_json`) and the `raw` reply the provider sent back (evals turn on [raw capture](response.md#raw)). A failure that looks wrong is often a check that is too crude: read the text before
 changing the prompt.
+
+### Replaying recorded answers
+
+```bash
+REPLAY=1 bin/rails ai:eval
+```
+
+Scores the newest recording of each eval again: **no model call, no key, no cost**. Use it to develop an assertion, or to check a
+changed one against answers you already paid for. The plan says `calls: 0`. A replay appends nothing to the file.
+
+A replay is only honest while the request is the one that was recorded, so each `ask` stores a fingerprint of the request it
+sent (model, system prompt, messages, tools). If the prompt, model or message changed, the replay stops with `the request differs
+from the recorded one`: the old answers say nothing about the new prompt, so record again with `RUN=1`. An eval with nothing
+recorded is skipped. The fingerprint cannot see a tool whose behavior changed: a replay scores recorded answers, it does not re-run tools.
 
 > **Evals are sent to the provider.** Don't put real customer data in them; write synthetic scenarios.
 
@@ -205,7 +222,8 @@ changing the prompt.
 
 - `assert_judged`: asking a second model to grade an answer. It needs a fixed judge model and a spot-check against human
   scores before it can be trusted.
-- Baselines and regression reports (compare this run with the last one), and replaying recorded answers without calling the model.
+- Baselines and regression reports (compare this run with the last one).
+- New-field detection: telling you when a model starts sending data the last one did not.
 - A cost estimate in the plan. It shows the call count only: ActiveAI has no price list.
 
 ## The blind-comparison harness

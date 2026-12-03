@@ -1,3 +1,5 @@
+require "time"
+
 module ActiveAI
   # What one agent call produced, in the same shape whichever provider answered.
   #
@@ -24,6 +26,29 @@ module ActiveAI
   ) do
     # turn_log is optional so a Response built before it existed (a test double, a stored one) still loads.
     def initialize(turn_log: [], run_id: nil, raw: [], **fields) = super(turn_log: turn_log, run_id: run_id, raw: raw, **fields)
+
+    # The other way round from as_json: a Response from the Hash (or its JSON) an app stored, with symbols, times and the keys the
+    # code reads (usage, tool_calls, turn_log entries) restored. `raw` is not in as_json; pass it in the hash to bring it back.
+    #   ActiveAI::Response.from_h(JSON.parse(stored_json))
+    def self.from_h(source)
+      hash = source.to_h.transform_keys(&:to_s)
+      symbolize = ->(entry) { entry.is_a?(Hash) ? entry.transform_keys(&:to_sym) : entry }
+      turn = lambda do |entry|
+        symbolize.(entry).tap do |filed|
+          filed[:usage] = symbolize.(filed[:usage]) if filed.key?(:usage)
+          filed[:tool_calls] = Array(filed[:tool_calls]).map(&symbolize) if filed.key?(:tool_calls)
+        end
+      end
+
+      new(
+        text: hash["text"], data: hash["data"], data_error: hash["data_error"], provider: hash["provider"]&.to_sym,
+        requested_model: hash["requested_model"], model: hash["model"], finish_reason: hash["finish_reason"]&.to_sym,
+        raw_finish_reason: hash["raw_finish_reason"], refusal: hash["refusal"], usage: symbolize.(hash["usage"]), turns: hash["turns"],
+        request_id: hash["request_id"], tool_calls: Array(hash["tool_calls"]).map(&symbolize), latency: hash["latency"],
+        start_time: hash["start_time"] && Time.iso8601(hash["start_time"]), end_time: hash["end_time"] && Time.iso8601(hash["end_time"]),
+        turn_log: Array(hash["turn_log"]).map(&turn), run_id: hash["run_id"], raw: Array(hash["raw"])
+      )
+    end
 
     def complete? = finish_reason == :complete
     def truncated? = finish_reason == :truncated
