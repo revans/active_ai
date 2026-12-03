@@ -17,7 +17,7 @@ Think of it like a database connection: the connection pool configuration lives 
 
 ```bash
 rails generate active_ai:agent Writing
-# creates app/ai/agents/writing_agent.rb
+# creates app/ai/agents/writing_agent.rb, its unit test (test/ai/agents) and an eval (test/evals; --no-eval skips it)
 ```
 
 Generated agents inherit from `ApplicationAgent`, which is your app-level base class (itself inheriting from `ActiveAI::Agent::Base`).

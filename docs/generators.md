@@ -74,9 +74,17 @@ Generates a new agent class.
 ```bash
 rails generate active_ai:agent Writing
 # creates app/ai/agents/writing_agent.rb
+#         test/ai/agents/writing_agent_test.rb   (free, offline: `bin/rails ai:test`)
+#         test/evals/writing_agent_eval.rb       (calls a real model: `bin/rails ai:eval`)
+
+rails generate active_ai:agent Writing --no-eval   # the agent and its unit test only
 ```
 
 The generated agent inherits from `ApplicationAgent` and includes a commented example for prompt file loading.
+
+The eval is the same one `active_ai:eval` writes (above), so a new agent starts with a place to test its prompt. It costs nothing until you run it:
+evals live in `test/evals/`, which `rails test` does not run, and `bin/rails ai:eval` only prints a plan unless you add `RUN=1`. `--skip`, `--force` and
+`rails destroy` apply to the eval as they do to the agent.
 
 ---
 

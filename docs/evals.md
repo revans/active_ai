@@ -40,6 +40,9 @@ which `rails test` does not pick up, and you run them on purpose with `bin/rails
 rails generate active_ai:eval Refund     # creates test/evals/refund_agent_eval.rb
 ```
 
+`rails generate active_ai:agent Refund` already writes this file next to the agent (`--no-eval` skips it), so a new agent starts with an eval; use
+`active_ai:eval` for an agent that exists already.
+
 1. Edit the eval: set the message, the checks, `runs` and `pass_rate`.
 2. **Plan it.** Nothing is sent:
    ```bash
