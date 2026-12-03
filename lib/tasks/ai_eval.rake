@@ -1,0 +1,34 @@
+namespace :ai do
+  desc "Run ActiveAI evals (test/evals/**/*_eval.rb). Plans only unless RUN=1: real calls cost money. " \
+       "Options: FILES=glob,glob  ONLY=text (class or eval name)  EVAL_PROVIDER=openai  EVAL_MODEL=..."
+  task eval: :environment do
+    require "active_ai/eval"
+    # An eval file that requires the app's test_helper installs Minitest's autorun, which would run every eval a second time at
+    # exit (a second bill) or print skips after a plan. This task is the one place that runs them.
+    Minitest.class_variable_set(:@@installed_at_exit, true) if Minitest.class_variable_defined?(:@@installed_at_exit)
+    test_dir = Rails.root.join("test").to_s
+    $LOAD_PATH.unshift(test_dir) unless $LOAD_PATH.include?(test_dir)
+
+    patterns = ENV.fetch("FILES", Rails.root.join("test/evals/**/*_eval.rb").to_s).split(",").map(&:strip)
+    files = patterns.flat_map { |pattern| Dir[pattern] }.map { |file| File.expand_path(file) }.uniq.sort
+    abort "No evals found for #{patterns.join(', ')}. Write them in test/evals/*_eval.rb or point FILES= at them." if files.empty?
+    files.each { |file| require file }
+
+    plan = ActiveAI::Eval::Plan.new(ActiveAI::Eval.defined_classes, only: ENV["ONLY"])
+    puts plan
+    abort "\nNo evals matched#{" ONLY=#{plan.only}" if plan.only}." if plan.empty?
+
+    unless ActiveAI::Eval.live?
+      puts "\nNothing was sent. Re-run with RUN=1 to make these calls."
+      next
+    end
+
+    abort "\nNot running: no API key for #{plan.provider}. Add active_ai.#{plan.provider}_api_key with `bin/rails credentials:edit`, " \
+          "or set EVAL_PROVIDER." unless plan.key_found?
+
+    puts
+    passed = Minitest.run([ "-v", *(plan.name_filter ? [ "-n", plan.name_filter ] : []) ])
+    puts "\nEach run is recorded in #{ActiveAI::Eval.record_path}"
+    exit(1) unless passed
+  end
+end

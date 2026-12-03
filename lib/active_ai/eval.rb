@@ -18,6 +18,8 @@
 #
 #   RUN=1 bin/rails test test/evals/refund_agent_eval.rb
 #
+# Plan and run them all: `bin/rails ai:eval` (plan only), `RUN=1 bin/rails ai:eval`. FILES= and ONLY= narrow it.
+#
 # Provider and model: EVAL_PROVIDER and EVAL_MODEL (default anthropic / claude-haiku-5-5). Every run is appended to
 # tmp/ai_eval_runs.jsonl under the app (ActiveAI::Eval.record_path to move it), with the model's text for each run.
 require "json"
@@ -31,6 +33,7 @@ module ActiveAI
 
     class_attribute :_runs, default: 3
     class_attribute :_pass_rate, default: 0.8
+    class_attribute :_evals, default: []
 
     class << self
       def live? = ENV["RUN"] == "1"
@@ -42,12 +45,17 @@ module ActiveAI
 
       attr_writer :record_path
 
+      # Every eval class that has declared at least one `eval`, for the plan and `rake ai:eval`.
+      def defined_classes = subclasses.flat_map { |klass| [ klass, *klass.defined_classes ] }.select { |klass| klass._evals.any? }.uniq.sort_by { |klass| klass.name.to_s }
+
       def record_path = @record_path || Rails.root.join("tmp/ai_eval_runs.jsonl")
 
       # One eval = one Minitest test. The block runs `runs` times; each run is scored on its own.
       def eval(name, runs: nil, pass_rate: nil, &block)
         count, threshold = runs || _runs, pass_rate || _pass_rate
-        define_method("test_eval_#{name.parameterize(separator: '_')}") do
+        test = "test_eval_#{name.parameterize(separator: '_')}"
+        self._evals = _evals + [ { name: name, test: test, runs: count, pass_rate: threshold } ]
+        define_method(test) do
           skip "plan: #{count} real calls (RUN=1 to make them)" unless ActiveAI::Eval.live?
 
           results = Array.new(count) { |index| score_one(index + 1, &block) }
@@ -110,3 +118,5 @@ module ActiveAI
     end
   end
 end
+
+require "active_ai/eval/plan"
