@@ -204,8 +204,9 @@ changing the prompt.
 - Baselines and regression reports (compare this run with the last one), and replaying recorded answers without calling the model.
 - A cost estimate in the plan. It shows the call count only: ActiveAI has no price list.
 
-## The older generator
+## The blind-comparison harness
 
-`rails generate active_ai:evaluation` ([evaluation.md](evaluation.md)) is a different tool for a related question: it copies a
-provider-comparison harness into your app (`bin/rails ai:compare`), with a blind transcript you read without knowing which
-model wrote what. Evals are library code (`ActiveAI::Eval`), so there is nothing copied to drift. Both work today.
+`rails generate active_ai:evaluation` ([evaluation.md](evaluation.md)) answers a different question: it copies a provider-comparison
+harness into your app (`bin/rails ai:compare`) and writes a blind transcript, so a person reads the answers without knowing which model
+wrote what. Evals count passed checks and cannot tell you which answer *reads* better; use the harness for that. Evals are library code
+(`ActiveAI::Eval`), so there is nothing copied to drift. Both are kept.

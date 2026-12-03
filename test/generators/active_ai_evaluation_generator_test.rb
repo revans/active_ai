@@ -32,6 +32,13 @@ class ActiveAIEvaluationGeneratorTest < Rails::Generators::TestCase
     assert_file "lib/tasks/ai_evaluation.rake", /task compare: :environment/
   end
 
+  test "says what it is for and points to active_ai:eval for the repeated-run checks" do
+    output = run_generator
+
+    assert_match "This harness is for reading answers blind", output
+    assert_match "rails generate active_ai:eval", output
+  end
+
   test "every generated Ruby file is valid Ruby" do
     run_generator
     Dir[File.join(destination_root, "{app,lib,test}/**/*.{rb,rake}")].each do |path|

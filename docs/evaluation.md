@@ -6,7 +6,7 @@ everywhere: **which provider and model is better for *my* prompts?**
 You describe a few scenarios, it runs each one through every provider several times, scores what came back with
 checks you control, and writes a transcript you can read without knowing which model wrote what.
 
-> To test prompts with Minitest-style evals that run several times and pass at a rate (and compare providers or agent versions on them), see [evals.md](evals.md). This page is the older, generated harness.
+> **Which one?** Use this harness when you want to *read* answers without knowing which model wrote them. To check a prompt with assertions that run several times and pass at a rate, and to compare providers or agent versions on those checks, use [evals](evals.md) (`rails g active_ai:eval`). The two answer different questions and both are kept.
 
 It is a different job from the gem's own live contract tests (`rake test:live`). Those check that the *library* talks
 to each provider correctly. This checks how well each model handles *your* prompts.

@@ -36,6 +36,9 @@ module ActiveAI
                RUN=1 bin/rails ai:compare        # makes the real calls (costs money) and writes tmp/ai_comparison/
             3. Add your product's own checks to app/ai/evaluation/checks.rb.
           Read the blind transcript (report.md) before opening key.json.
+
+        This harness is for reading answers blind. To test a prompt with checks that run several times and pass at a rate,
+        or to compare providers and agent versions on those checks, see `rails generate active_ai:eval` (docs/evals.md).
         NEXT
       end
     end
