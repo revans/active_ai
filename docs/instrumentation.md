@@ -30,6 +30,32 @@ end
 
 Use a run id of your own with `ActiveAI::Instrumentation.with_run(run_id: "...") { ... }`. Save `agent.run_id` (or `response.run_id`) with whatever the app keeps from a run — a message, an audit row — to find the run again. `stream_agent` runs as one run, including its `after_stream` and `on_error` blocks, and keeps the Rails `request_id` under `ActionController::Live`'s own thread.
 
+## Events at a glance
+
+Subscribe to one by name, or to all of them with `/\.active_ai\z/`. Each links to its payload below.
+
+| Event | Fires | From |
+|---|---|---|
+| [`agent_request`](#agent_requestactive_ai) | Before every provider call, with what is sent to the provider | Agent |
+| [`agent_turn`](#agent_turnactive_ai) | After every provider call: what the model said and asked for, before any tool runs | Agent |
+| [`agent_usage`](#agent_usageactive_ai) | Once per call, with the tokens every provider call in it used (use this to count spend) | Agent |
+| [`agent_complete`](#agent_completeactive_ai) | Once per `complete`, the whole agent turn including its tool loop | Agent |
+| [`agent_stream`](#agent_streamactive_ai) | Around the raw stream loop | Agent |
+| [`tool_call`](#tool_callactive_ai) | Once per tool call, however the tool is invoked | Tool |
+| [`record_query`](#record_queryactive_ai) | Once per `RecordQuery` call: what the model asked to read (never the rows) | Built-in tool |
+| [`workflow_run`](#workflow_runactive_ai) | Once per workflow run | Workflow |
+| [`workflow_step`](#workflow_stepactive_ai) | Once per `step(...)` | Workflow |
+| [`workflow_parallel_step`](#workflow_parallel_stepactive_ai) | Once per `parallel_step(...)`, wrapping the whole batch | Workflow |
+| [`orchestrator_route`](#orchestrator_routeactive_ai) | Once per orchestrator call: the routing decision | Orchestrator |
+| [`orchestrator_dispatch`](#orchestrator_dispatchactive_ai) | Each time the orchestrator routes to an agent or workflow | Orchestrator |
+| [`command_call`](#command_callactive_ai) | Once per command | Command |
+| [`skill_resolve`](#skill_resolveactive_ai) | Each time a skill's content is resolved into a prompt | Skill |
+
+Every event carries `:run_id`, `:span_id` and `:parent_span_id` (above) and, when called from a workflow or orchestrator, `:caller_type` and
+`:caller_name` ([Caller context](#caller-context)). The tables below list the keys each event adds. Evals (`ActiveAI::Eval`) call agents, so a run
+fires these too, but evals add no events of their own. The raw provider replies ([`Response#raw`](response.md#raw)) are not in any event: they
+are large and opt-in, so keep them from the `Response`.
+
 ## Event reference
 
 ### `agent_request.active_ai`
@@ -209,7 +235,7 @@ Fires once per `step(...)` call within a workflow.
 | `:step_name` | String | Class name of the agent or tool that ran |
 | `:input_length` | Integer | Character length of the `:message` kwarg |
 | `:output_length` | Integer | Character length of the result |
-| `:usage` | Hash\|nil | Token counts from the agent; `nil` for tool steps |
+| `:usage` | Hash | Token counts from the agent. *Agent steps only: a tool step sends no `:usage` key, so `payload[:usage]` is `nil`.* |
 | `:caller_type` | Symbol\|nil | Caller context |
 | `:caller_name` | String\|nil | Caller class name |
 

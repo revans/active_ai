@@ -1,6 +1,6 @@
 module ActiveAI
   module Concerns
-    # Provides instrument_step — a private helper that fires "step.active_ai"
+    # Provides instrument_step — a private helper that fires "workflow_step.active_ai"
     # around a block of work. Include in any class that coordinates agent or
     # tool dispatch (Workflow, Orchestrator) so the notification logic lives
     # in one place rather than being duplicated at each coordination site.
@@ -18,8 +18,8 @@ module ActiveAI
     module Instrumentable
       private
 
-      # Fires a step-level notification. event: defaults to active_ai.workflow.step
-      # but orchestrators pass active_ai.orchestrator.dispatch to distinguish dispatches
+      # Fires a step-level notification. event: defaults to workflow_step.active_ai
+      # but orchestrators pass orchestrator_dispatch.active_ai to distinguish dispatches
       # from workflow steps.
       def instrument_step(target_name, input_length:, event: "workflow_step.active_ai")
         result = nil

@@ -73,7 +73,7 @@ module ActiveAI
       # Tool class:   step(ActiveAI::Tools::WebSearch, query: input)
       # Tool instance: step(WriteDocumentSectionTool.new(document: @doc), topic: "intro", content: html)
       #
-      # Fires "step.active_ai" with:
+      # Fires "workflow_step.active_ai" with:
       #   :workflow_class — name of this workflow class
       #   :agent_class    — name of the agent or tool class that ran
       #   :input_length   — character length of the :message kwarg (proxy for input size)
