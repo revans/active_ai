@@ -1,6 +1,7 @@
 namespace :ai do
   desc "Run ActiveAI evals (test/evals/**/*_eval.rb). Plans only unless RUN=1: real calls cost money. " \
-       "Options: FILES=glob,glob  ONLY=text (class or eval name)  EVAL_PROVIDER=openai  EVAL_MODEL=..."
+       "Options: FILES=glob,glob  ONLY=text (class or eval name)  EVAL_PROVIDER=openai  EVAL_MODEL=...  " \
+       "Compare: PROVIDERS=anthropic:claude-haiku-5-5,openai  VERSIONS=v1,v2"
   task eval: :environment do
     require "active_ai/eval"
     # An eval file that requires the app's test_helper installs Minitest's autorun, which would run every eval a second time at
@@ -14,20 +15,24 @@ namespace :ai do
     abort "No evals found for #{patterns.join(', ')}. Write them in test/evals/*_eval.rb or point FILES= at them." if files.empty?
     files.each { |file| require file }
 
-    plan = ActiveAI::Eval::Plan.new(ActiveAI::Eval.defined_classes, only: ENV["ONLY"])
+    ActiveAI::Eval.variants = ActiveAI::Eval::Variant.parse(providers: ENV["PROVIDERS"], versions: ENV["VERSIONS"])
+    ActiveAI::Eval.reset_scorecard
+    plan = ActiveAI::Eval::Plan.new(ActiveAI::Eval.defined_classes, only: ENV["ONLY"], variants: ActiveAI::Eval.variants)
     puts plan
     abort "\nNo evals matched#{" ONLY=#{plan.only}" if plan.only}." if plan.empty?
+    abort "\nNot comparing:\n  #{plan.missing_versions.join("\n  ")}" if plan.missing_versions.any?
 
     unless ActiveAI::Eval.live?
       puts "\nNothing was sent. Re-run with RUN=1 to make these calls."
       next
     end
 
-    abort "\nNot running: no API key for #{plan.provider}. Add active_ai.#{plan.provider}_api_key with `bin/rails credentials:edit`, " \
-          "or set EVAL_PROVIDER." unless plan.key_found?
+    abort "\nNot running: no API key for #{plan.missing_keys.join(', ')}. Add active_ai.<provider>_api_key with `bin/rails credentials:edit`, " \
+          "or limit PROVIDERS / EVAL_PROVIDER." unless plan.key_found?
 
     puts
     passed = Minitest.run([ "-v", *(plan.name_filter ? [ "-n", plan.name_filter ] : []) ])
+    puts "\n#{ActiveAI::Eval.scorecard}" unless ActiveAI::Eval.scorecard.empty?
     puts "\nEach run is recorded in #{ActiveAI::Eval.record_path}"
     exit(1) unless passed
   end

@@ -18,6 +18,9 @@
 #
 #   RUN=1 bin/rails test test/evals/refund_agent_eval.rb
 #
+# Compare providers, models or agent versions on the same evals: PROVIDERS=anthropic:claude-haiku-5-5,openai VERSIONS=v1,v2
+# (versions are declared in the class with `agent_versions`). The result is a scorecard of passed runs per variant.
+#
 # Plan and run them all: `bin/rails ai:eval` (plan only), `RUN=1 bin/rails ai:eval`. FILES= and ONLY= narrow it.
 #
 # Provider and model: EVAL_PROVIDER and EVAL_MODEL (default anthropic / claude-haiku-5-5). Every run is appended to
@@ -34,6 +37,7 @@ module ActiveAI
     class_attribute :_runs, default: 3
     class_attribute :_pass_rate, default: 0.8
     class_attribute :_evals, default: []
+    class_attribute :_versions, default: {}
 
     class << self
       def live? = ENV["RUN"] == "1"
@@ -44,6 +48,21 @@ module ActiveAI
       def run_model = ENV["EVAL_MODEL"] || "claude-haiku-5-5"
 
       attr_writer :record_path
+
+      # Set by `rake ai:eval` (PROVIDERS=, VERSIONS=): the variants every eval runs under, or nil for an ordinary run.
+      attr_accessor :variants
+
+      def scorecard = (@scorecard ||= Eval::Scorecard.new)
+      def reset_scorecard = (@scorecard = Eval::Scorecard.new)
+
+      # Named versions of the agent under test, compared with VERSIONS=v1,v2 (a prompt change, a new agent class):
+      #   agent_versions "v1" => RefundAgentV1, "v2" => RefundAgent
+      def agent_versions(map) = (self._versions = map.transform_keys(&:to_s))
+
+      def agent_for(version)
+        return agent unless version
+        _versions.fetch(version.to_s) { raise ArgumentError, "#{name} has no agent version #{version.inspect} (declared: #{_versions.keys.inspect})" }
+      end
 
       # Every eval class that has declared at least one `eval`, for the plan and `rake ai:eval`.
       def defined_classes = subclasses.flat_map { |klass| [ klass, *klass.defined_classes ] }.select { |klass| klass._evals.any? }.uniq.sort_by { |klass| klass.name.to_s }
@@ -57,6 +76,7 @@ module ActiveAI
         self._evals = _evals + [ { name: name, test: test, runs: count, pass_rate: threshold } ]
         define_method(test) do
           skip "plan: #{count} real calls (RUN=1 to make them)" unless ActiveAI::Eval.live?
+          next compare(name, count, ActiveAI::Eval.variants, &block) if ActiveAI::Eval.variants
 
           results = Array.new(count) { |index| score_one(index + 1, &block) }
           passed = results.count { |result| result[:passed] }
@@ -69,8 +89,10 @@ module ActiveAI
     end
 
     # Builds the agent with this run's provider and model, calls it, and returns the Response.
+    # In a comparison the variant decides the agent version, provider and model.
     def ask(**arguments)
-      self.class.agent.new(**arguments, provider: self.class.run_provider, model: self.class.run_model).generate.tap { |response| @last_text = response.text.to_s }
+      klass, provider, model = @variant ? [ self.class.agent_for(@variant.version), @variant.provider, @variant.model ] : [ self.class.agent, self.class.run_provider, self.class.run_model ]
+      klass.new(**arguments, provider: provider, model: model).generate.tap { |response| @last_text = response.text.to_s }
     end
 
     # Short names for the cheap assertions. The first three are the gem's own Response assertions (ActiveAI::TestHelper).
@@ -100,6 +122,20 @@ module ActiveAI
 
     private
 
+    # Comparison mode: every variant gets `count` runs of the eval, scored the same way. Nothing here fails on the pass rate:
+    # the scorecard is the result.
+    def compare(name, count, variants, &block)
+      variants.each do |variant|
+        @variant = variant
+        results = Array.new(count) { |index| score_one(index + 1, &block) }
+        ActiveAI::Eval.scorecard.add(eval: "#{self.class.name || 'anonymous'}: #{name}", variant: variant, passed: results.count { |r| r[:passed] }, runs: count)
+        record(name, results, variant)
+      end
+      pass
+    ensure
+      @variant = nil
+    end
+
     # One run: a failed assertion or a provider error is a failed run, never a crash of the whole eval.
     def score_one(run, &block)
       @last_text = nil
@@ -109,14 +145,16 @@ module ActiveAI
       { run: run, passed: false, why: failure.message.gsub(/\s+/, " ")[0, 300], text: @last_text.to_s[0, 6000] }
     end
 
-    def record(name, results)
+    def record(name, results, variant = nil)
       path = self.class.record_path
       FileUtils.mkdir_p(File.dirname(path))
       File.open(path, "a") do |file|
-        file.puts JSON.generate(at: Time.now.utc.iso8601, eval: "#{self.class.name || 'anonymous'}: #{name}", model: self.class.run_model, results: results)
+        file.puts JSON.generate(at: Time.now.utc.iso8601, eval: "#{self.class.name || 'anonymous'}: #{name}",
+                                model: variant ? variant.model : self.class.run_model, variant: variant&.label, results: results)
       end
     end
   end
 end
 
+require "active_ai/eval/comparison"
 require "active_ai/eval/plan"

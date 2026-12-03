@@ -6,9 +6,10 @@ module ActiveAI
       def key = "#{klass.name}##{test}"
     end
 
-    attr_reader :items, :only
+    attr_reader :items, :only, :variants
 
-    def initialize(classes, only: nil)
+    def initialize(classes, only: nil, variants: nil)
+      @variants = variants
       @only = only.to_s.strip.gsub(/\s+/, "_").presence
       @items = classes.flat_map { |klass| klass._evals.map { |entry| Item.new(klass: klass, **entry) } }
       @items.select! { |item| item.key.match?(Regexp.new(Regexp.escape(@only), Regexp::IGNORECASE)) } if @only
@@ -17,24 +18,40 @@ module ActiveAI
     def empty? = items.empty?
 
     # Each run is at least one call: an agent that loops over tools makes more.
-    def calls = items.sum(&:runs)
+    def calls = items.sum(&:runs) * (variants&.size || 1)
 
     def provider = Eval.run_provider
     def model = Eval.run_model
-    def key_found? = ActiveAI.config.api_key_for(provider).present?
+    def key_found? = missing_keys.empty?
+
+    # The providers this run would call that have no key (every variant's provider in a comparison).
+    def missing_keys = (variants ? variants.map(&:provider).uniq : [ provider ]).reject { |name| ActiveAI.config.api_key_for(name).present? }
+
+    # One message per eval class that lacks an agent version a comparison asks for. A comparison must not run half-compared.
+    def missing_versions
+      wanted = variants.to_a.filter_map(&:version).uniq
+      items.map(&:klass).uniq.flat_map do |klass|
+        (wanted - klass._versions.keys).map { |version| "#{klass.name} has no agent version #{version.inspect} (declared: #{klass._versions.keys.inspect})" }
+      end
+    end
 
     # The pattern to hand to Minitest's --name so the run covers exactly these evals. Minitest ignores a trailing /i, so the
     # case-insensitivity is written into the pattern.
     def name_filter = only && "/(?i:#{Regexp.escape(only)})/"
 
     def to_s
-      lines = [ "AI evals (#{Eval.live? ? 'running' : 'plan only, nothing sent'})",
-                "  provider: #{provider} (#{model}, key #{key_found? ? 'found' : 'MISSING'})" ]
+      lines = [ "AI evals (#{Eval.live? ? 'running' : 'plan only, nothing sent'})" ]
+      if variants
+        lines << "  comparing #{variants.size} #{variants.size == 1 ? "variant" : "variants"}:"
+        variants.each { |variant| lines << "    #{variant.label} (key #{ActiveAI.config.api_key_for(variant.provider).present? ? 'found' : 'MISSING'})" }
+      else
+        lines << "  provider: #{provider} (#{model}, key #{key_found? ? 'found' : 'MISSING'})"
+      end
       items.group_by(&:klass).each do |klass, group|
         lines << "  #{klass.name || 'anonymous'}"
         group.each { |item| lines << "    #{item.name}: #{item.runs} runs, passes at #{(item.pass_rate * 100).round}%" }
       end
-      lines << "  calls: at least #{calls} real model calls (more for agents that use tools)"
+      lines << "  calls: at least #{calls} real model calls#{" (#{items.sum(&:runs)} per variant)" if variants} (more for agents that use tools)"
       lines.join("\n")
     end
   end
