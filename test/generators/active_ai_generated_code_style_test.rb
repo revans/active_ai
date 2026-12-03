@@ -15,6 +15,7 @@ class ActiveAIGeneratedCodeStyleTest < ActiveSupport::TestCase
     "active_ai:memory:install" => [ [], [ "--vector=pgvector" ] ],
     "active_ai:event_log"      => [ [ "--link-to=messages" ], [ "--timescaledb" ] ],
     "active_ai:agent"          => [ [ "Writing" ] ],
+    "active_ai:eval"           => [ [ "Writing" ] ],
     "active_ai:tool"           => [ [ "PriceCheck" ] ],
     "active_ai:skill"          => [ [ "Tone" ] ],
     "active_ai:command"        => [ [ "LeaveEditor" ] ],

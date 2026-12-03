@@ -47,6 +47,26 @@ checks, options, reading the results, and customizing, is in **[evaluation.md](e
 
 ---
 
+## `active_ai:eval`
+
+Creates an eval for an agent: a Minitest class that runs the agent against a real model several times and passes when enough runs pass.
+
+```bash
+rails generate active_ai:eval Refund        # or RefundAgent
+# creates test/evals/refund_agent_eval.rb
+
+bin/rails ai:eval            # plan only: how many real calls, nothing sent
+RUN=1 bin/rails ai:eval      # make the calls (costs money)
+```
+
+Evals live in `test/evals/*_eval.rb`, so `rails test` never runs them. This is not `active_ai:evaluation` (above), which scaffolds app-owned
+provider-comparison code. The eval classes are `ActiveAI::Eval` from the gem; to compare providers or agent versions on the same evals, set
+`PROVIDERS=anthropic,openai` or `VERSIONS=v1,v2`.
+
+Every other generator writes its own free, offline test to `test/ai/`. `bin/rails ai:test` runs just those (`bin/rails test test/ai`).
+
+---
+
 ## `active_ai:agent`
 
 Generates a new agent class.

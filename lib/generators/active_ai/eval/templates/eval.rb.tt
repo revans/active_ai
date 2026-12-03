@@ -1,0 +1,25 @@
+require "test_helper"
+require "active_ai/eval"
+
+# Evals call a real model, so `rails test` does not run them.
+#
+#   bin/rails ai:eval            # the plan: how many real calls, nothing sent
+#   RUN=1 bin/rails ai:eval      # make the calls
+#   PROVIDERS=anthropic,openai bin/rails ai:eval   # compare providers on the same evals
+#
+# A model's answer changes from run to run, so each eval runs `runs` times and passes when `pass_rate` of the runs pass.
+class <%= agent_name %>Eval < ActiveAI::Eval
+  agent <%= agent_name %>
+  runs 5
+  pass_rate 0.8
+
+  eval "answers a plain request" do
+    answer = ask(message: "Hello")
+
+    assert_finished answer
+    # assert_contains answer, "..."
+    # assert_excludes answer, "..."
+    # assert_matches answer, /.../
+    # assert_within answer, seconds: 10, output_tokens: 400
+  end
+end
