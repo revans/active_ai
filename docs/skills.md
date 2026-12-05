@@ -82,23 +82,40 @@ The skill context is `{ message: @message, context: @context }` — the agent's 
 
 ## Registering skills on an agent
 
-Three ways to register skills — all can be combined on the same agent:
+`skills` takes one or more arguments. Classes, arrays of classes and inline strings can be mixed, and all forms can be combined across calls on the same agent:
 
 ```ruby
 class WritingAgent < ApplicationAgent
-  # Single skill class
-  skills ToneSkill
-
-  # Array of skill classes
-  skills [BlogStructureSkill, CitationStyleSkill]
-
-  # Inline string — works like an anonymous skill
-  skills "Prefer active voice over passive voice."
-  skills "Never use the word 'utilize'."
+  skills ToneSkill                                # one class
+  skills BlogStructureSkill, CitationStyleSkill   # several
+  skills [VoiceSkill, HeadlineSkill]              # an array
+  skills "Never use the word 'utilize'."          # inline string, an anonymous skill
 end
 ```
 
-Skills accumulate — each `skills` call appends to the list. A subclass inherits its parent's skills and can add more.
+Skills accumulate: each `skills` call appends to the list, and a subclass inherits its parent's skills and can add more.
+
+### Conditional skills
+
+`if:` and `unless:` decide on each call whether a class-level skill is loaded. Each takes a lambda, which runs on the agent instance (so `@message`, `@context` and the agent's own methods are available), or the name of an agent method. A trailing block works as `if:`.
+
+```ruby
+class WritingAgent < ApplicationAgent
+  skills FormalToneSkill, if: -> { @context.to_s.include?("formal") }
+  skills LegalDisclaimerSkill, unless: :internal?
+  skills(CitationSkill) { @context.present? }
+
+  private
+
+  def internal? = @context.to_s.include?("internal")
+end
+```
+
+- `if:` and `unless:` together: the skill loads only when both allow it.
+- A condition covers every skill named in that one `skills` call.
+- Conditions are inherited along with the skills.
+- Don't declare the same skill class twice with different conditions: the later condition replaces the earlier one for both entries.
+- A condition that is not a lambda, block or method name raises `ArgumentError` when the class loads.
 
 ---
 

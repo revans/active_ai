@@ -37,12 +37,13 @@ module ActiveAI
         set_callback(:complete, :after, *args, &block)
       end
 
-      class_attribute :_provider_name, :_model_config, :_cache_config, :_tools, :_system_prompt, :_skills
+      class_attribute :_provider_name, :_model_config, :_cache_config, :_tools, :_system_prompt, :_skills, :_skill_conditions
       class_attribute :_response_schema, :_provider_options, :_max_tokens
       class_attribute :provider_model_defaults, default: {}
       self._cache_config = {}
       self._tools        = []
       self._skills       = []
+      self._skill_conditions = {}.compare_by_identity
       self._provider_options = {}
 
       # Class-level declarations ─────────────────────────────────────────────────
@@ -80,17 +81,35 @@ module ActiveAI
         self._tools = _tools + Array(input)
       end
 
-      # Accepts a skill class, an array of skill classes, or a plain string.
-      # Strings are wrapped as anonymous inline skills. Can be called multiple times.
+      # Registers skills this agent always loads. Takes one or more skill classes, arrays of them, or plain strings
+      # (wrapped as anonymous inline skills). Can be called multiple times; subclasses inherit and add.
       #
       #   skills BlogStructureSkill
+      #   skills ToneSkill, VoiceSkill
       #   skills [ToneSkill, VoiceSkill]
       #   skills "Always prefer active voice."
       #
+      # Make the load conditional with if: / unless: (a lambda run on the agent instance, or a method name), or a
+      # trailing block, which counts as if:. The condition is checked on every call; the skill is left out when it fails.
+      #
+      #   skills FormalToneSkill, if: -> { @context.to_s.include?("formal") }
+      #   skills LegalSkill, unless: :internal?
+      #   skills(CitationSkill) { @context.present? }
+      #
       # Passing an instance raises immediately — a common mistake:
       #   skills ToneSkill.new   # → ArgumentError: pass the class, not an instance
-      def self.skills(input)
-        items = Array(input).map do |item|
+      def self.skills(*inputs, **options, &block)
+        unknown = options.keys - %i[if unless]
+        raise ArgumentError, "#{name || self}.skills: unknown option(s) #{unknown.map(&:inspect).join(', ')} (use if: or unless:)" if unknown.any?
+        raise ArgumentError, "#{name || self}.skills: pass either if: or a block, not both" if block && options.key?(:if)
+
+        conditions = { if: options[:if] || block, unless: options[:unless] }.compact
+        conditions.each do |key, cond|
+          next if cond.respond_to?(:call) || cond.is_a?(Symbol)
+          raise ArgumentError, "#{name || self}.skills #{key}: expects a lambda, block or method name, got #{cond.class.name}"
+        end
+
+        items = inputs.flatten.map do |item|
           unless item.is_a?(String) || item.is_a?(Class)
             raise ArgumentError,
               "#{name || self}.skills expects a Skill class or String, got #{item.class.name} instance. " \
@@ -98,6 +117,8 @@ module ActiveAI
           end
           item.is_a?(String) ? { name: nil, content: item } : item
         end
+        # Conditions are kept beside the list, keyed by the entry itself, so _skills keeps its shape.
+        self._skill_conditions = _skill_conditions.merge(items.to_h { |item| [ item, conditions ] }.compare_by_identity) if conditions.any?
         self._skills = _skills + items
       end
 
@@ -390,7 +411,7 @@ module ActiveAI
           model:        resolved_model,
           max_tokens:   resolved_max_tokens,
           system:       build_system_prompt,
-          skills:       self.class._skills.map { |s| s.respond_to?(:to_definition) ? s.to_definition(skill_context) : s } +
+          skills:       active_class_skills.map { |s| s.respond_to?(:to_definition) ? s.to_definition(skill_context) : s } +
                         Array(@skills).map { |s| per_call_skill(s) },
           source_files: @source_files,
           messages:     build_messages,
@@ -548,6 +569,19 @@ module ActiveAI
       #   end
       def build_system_prompt
         (@system.presence || self.class._system_prompt).to_s
+      end
+
+      # Class-level skills whose if:/unless: conditions pass for this call.
+      def active_class_skills
+        self.class._skills.select do |skill|
+          cond = self.class._skill_conditions[skill]
+          next true if cond.blank?
+          (!cond.key?(:if) || run_skill_condition(cond[:if])) && !(cond.key?(:unless) && run_skill_condition(cond[:unless]))
+        end
+      end
+
+      def run_skill_condition(cond)
+        cond.is_a?(Symbol) ? send(cond) : instance_exec(&cond)
       end
 
       # Returns the context hash passed to skill definitions that accept context.

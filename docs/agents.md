@@ -94,6 +94,8 @@ Registers behavioral instructions that shape how the model responds. Skills are 
 ```ruby
 skills ToneSkill
 skills [BlogStructureSkill, CitationStyleSkill]
+skills ToneSkill, VoiceSkill                              # several at once
+skills FormalToneSkill, if: -> { @context.present? }      # conditional: also unless:, or a trailing block
 skills "Always prefer active voice over passive voice."   # inline string
 ```
 
