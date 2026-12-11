@@ -167,6 +167,13 @@ SummaryAgent.new(message: "Summarize this.").complete_structured
 the answer was cut off at the token limit, and
 `ConfigurationError` if the agent declares no schema. `complete` still returns the JSON text.
 
+### `effort`
+
+How hard the model should think, the same on every provider: `effort :low`, `:medium` or `:high` (anything else raises `ArgumentError`).
+OpenAI gets `reasoning.effort`, Anthropic `output_config.effort` on the Claude models that take it, and xAI ignores it. Unset, each
+provider keeps its own default. `provider_options` wins over it. Override `resolved_effort` for a per-instance value. See
+[providers.md](providers.md#effort) for the mapping and the models that refuse the field.
+
 ### `provider_options`
 
 Passes extra request parameters to one provider untouched, for anything a provider adds that the gem has not caught

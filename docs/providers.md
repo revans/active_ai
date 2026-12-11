@@ -54,7 +54,7 @@ API key resolution: `api_key_resolver` → `Rails.application.credentials.active
 
 **Output limit:** the agent's `max_tokens` is sent as `max_output_tokens`, which also counts reasoning tokens. `:unlimited` sends no limit parameter at all. See [`max_tokens`](agents.md#max_tokens).
 
-**Reasoning effort:** a model that reasons (names starting `o1`..`o9`, `gpt-5`, `gpt-6`) is sent `reasoning: { effort: "low" }` unless the caller chooses. Set it from outside the gem, per agent or per call:
+**Reasoning effort:** one setting works on every provider, `effort :low | :medium | :high` on the agent (see "Effort" below). OpenAI turns it into `reasoning.effort`. The rest of this paragraph is the OpenAI-specific control, which wins over `effort`. A model that reasons (names starting `o1`..`o9`, `gpt-5`, `gpt-6`) is sent `reasoning: { effort: "low" }` unless the caller chooses. Set it from outside the gem, per agent or per call:
 
 ```ruby
 provider_options openai: { reasoning_effort: "high" }   # or reasoning: { effort: "high" }
@@ -221,3 +221,28 @@ A provider's `last_finish_reason`, `last_raw_finish_reason`, `last_model` (the m
 request, which can differ from the one asked for) and `last_refusal` describe its most recent call. A custom
 provider gets the mapping by defining a `FINISH_REASONS` constant and setting `@last_model` and
 `@last_raw_finish_reason`; without them its responses report `finish_reason: :other`.
+
+---
+
+## Effort
+
+One setting says how hard a model should think, whatever model the agent runs on:
+
+```ruby
+class SummaryAgent < ApplicationAgent
+  effort :low        # :low, :medium or :high; anything else raises ArgumentError
+end
+```
+
+Leave it out and every provider keeps its own default. For one instance, override `resolved_effort` (like `resolved_max_tokens`). The value reaches the provider as `params[:effort]`, one of `"low"`, `"medium"`, `"high"`.
+
+| Provider | Sent as | Which models | When `effort` is not set |
+|---|---|---|---|
+| OpenAI | `reasoning: { effort: }` | models that reason (`o1`..`o9`, `gpt-5`, `gpt-6`); never to others | `"low"` (`OpenAI.default_reasoning_effort`) |
+| Anthropic | `output_config: { effort: }` | Opus 4.5 and later, Sonnet 4.6 and later, Haiku 5 and later, Fable, Mythos | nothing sent: Anthropic's own default (`high`, but `medium` on Opus 5.5 and Haiku 5.5) |
+| xAI | not sent, no error | Grok on chat completions does not take it | n/a |
+
+* **`provider_options` wins.** `provider_options openai: { reasoning_effort: "minimal" }` or `anthropic: { output_config: { effort: "max" } }` override `effort`. That is also the way to reach levels outside the three (Anthropic's `xhigh` and `max`, OpenAI's `minimal`) and to force the field onto a model the gem does not recognise.
+* **Anthropic and older models.** Claude Haiku 4.5 answers HTTP 400 "This model does not support the effort parameter" if it is sent the field (checked live, 2026-12-11). So the gem sends it only to the model families Anthropic lists as supporting it, and silently leaves it out for any other name (older models, aliases, new families it has not learned). It does not raise: an agent can keep `effort :low` while its model is switched. A new Claude family needs `Provider::Anthropic::EFFORT_MODELS` extended, or `provider_options`.
+* **Effort and `max_tokens`.** On Anthropic, effort covers every output token (text, tool calls, thinking), and thinking counts toward `max_tokens` even when it is not returned. On OpenAI reasoning tokens also count. A tight `max_tokens` with a high effort can truncate the answer (see `Response#truncated?`).
+* **Prompt caching.** Anthropic can invalidate cached prefixes when the top-level effort changes between requests, so keep it constant within one cached conversation.

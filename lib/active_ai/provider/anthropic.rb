@@ -131,8 +131,24 @@ module ActiveAI
         }
         tools = Array(canonical[:tools])
         params[:tools] = tools if tools.any?
+        apply_effort(params, canonical[:effort], canonical[:model])
         apply_structured_output(params, canonical[:response_schema])
         apply_options(params, canonical[:options])
+      end
+
+      # Models that take output_config.effort (Anthropic's effort docs, checked 2026-12-11): Opus 4.5 and later, Sonnet 4.6
+      # and later, Haiku 5 and later, Fable, Mythos. Haiku 4.5, Sonnet 4.5 and Opus 4.1 and earlier are not on the list and
+      # may reject the field, so it is not sent to them: the effort is ignored there instead of failing the request. A
+      # model name this pattern does not know (an alias, a new family) gets no effort; `provider_options anthropic:
+      # { output_config: { effort: "low" } }` sends it anyway.
+      EFFORT_MODELS = /\Aclaude-(opus-(4-[5-9]|[5-9])|sonnet-(4-[6-9]|[5-9])|haiku-[5-9]|fable|mythos)/
+
+      # The unified `effort` setting as output_config.effort. Effort covers every output token (thinking, text, tool
+      # calls), and thinking counts toward max_tokens, so a low max_tokens with a high effort can truncate the answer.
+      def apply_effort(params, effort, model)
+        return if effort.blank? || !model.to_s.match?(EFFORT_MODELS)
+
+        params[:output_config] = (params[:output_config] || {}).merge(effort: effort.to_sym)
       end
 
       # Anthropic's native structured outputs: output_config.format with a JSON schema. The answer comes back as

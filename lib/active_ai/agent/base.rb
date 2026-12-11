@@ -38,7 +38,7 @@ module ActiveAI
       end
 
       class_attribute :_provider_name, :_model_config, :_cache_config, :_tools, :_system_prompt, :_skills, :_skill_conditions
-      class_attribute :_response_schema, :_provider_options, :_max_tokens
+      class_attribute :_response_schema, :_provider_options, :_max_tokens, :_effort
       class_attribute :provider_model_defaults, default: {}
       self._cache_config = {}
       self._tools        = []
@@ -67,6 +67,17 @@ module ActiveAI
       # (see Response#truncated?). Precedence: this, then `model ..., max_tokens:`, then max_tokens in config/ai.yml.
       def self.max_tokens(limit)
         self._max_tokens = ActiveAI.token_limit(limit)
+      end
+
+      # How hard the model should think: :low, :medium or :high, the same on every provider (see ActiveAI::EFFORT_LEVELS).
+      #
+      #   effort :low
+      #
+      # OpenAI gets reasoning.effort, Anthropic output_config.effort (on the Claude models that take it); xAI and
+      # models that do not reason ignore it. Left unset, each provider keeps its own default. `provider_options` wins
+      # when it sets the provider's own field. For one instance, override `resolved_effort`.
+      def self.effort(level)
+        self._effort = ActiveAI.effort_level(level)
       end
 
       def self.system_prompt(text)
@@ -192,6 +203,11 @@ module ActiveAI
       # The output-token limit for this call: an Integer or :unlimited.
       def resolved_max_tokens
         self.class._max_tokens || self.class._model_config&.fetch(:max_tokens, nil) || ActiveAI.config.max_tokens
+      end
+
+      # The effort for this call: "low", "medium", "high" or nil (the provider's own default). Override per instance.
+      def resolved_effort
+        self.class._effort
       end
 
       # Returns the resolved provider name symbol.
@@ -419,6 +435,7 @@ module ActiveAI
           tools:        all_tools.map(&:to_definition)
         }
         params[:response_schema] = self.class._response_schema if self.class._response_schema
+        params[:effort]          = ActiveAI.effort_level(resolved_effort) if resolved_effort
         params[:options]         = request_options if request_options.present?
         params
       end
@@ -453,7 +470,7 @@ module ActiveAI
         ), span: span)
       end
 
-      REQUEST_SETTINGS = %i[system skills source_files tools max_tokens response_schema options cacheable].freeze
+      REQUEST_SETTINGS = %i[system skills source_files tools max_tokens effort response_schema options cacheable].freeze
 
       # Fires agent_request.active_ai before a provider call, under the span its turn will be filed under, so the
       # request is on record even when no answer ever comes back. Between them, a stream's request events carry

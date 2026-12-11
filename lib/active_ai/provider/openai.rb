@@ -24,6 +24,8 @@ module ActiveAI
     # agent, or in `request_options` for one call. With neither, models that reason (the gpt-5 and gpt-6 lines, o-series)
     # get DEFAULT_REASONING_EFFORT ("low", changeable with `ActiveAI::Provider::OpenAI.default_reasoning_effort =`; nil
     # sends none). Models that do not reason are never sent one. `reasoning_effort: nil` sends no effort at all.
+    # The agent-level `effort :low | :medium | :high` (canonical[:effort]) replaces that default for a reasoning model;
+    # `provider_options` still wins over it.
     class OpenAI < Base
       MODEL_DEFAULTS = %w[gpt-5.5 gpt-5.4 gpt-5.4-mini gpt-5.4-nano].freeze
 
@@ -142,13 +144,14 @@ module ActiveAI
         end
 
         options = Hash(canonical[:options]).symbolize_keys
-        effort  = options.key?(:reasoning_effort) ? options.delete(:reasoning_effort) : (default_effort_for(canonical[:model]) unless options.key?(:reasoning))
+        effort  = options.key?(:reasoning_effort) ? options.delete(:reasoning_effort) : (default_effort_for(canonical[:model], canonical[:effort]) unless options.key?(:reasoning))
         params[:reasoning] = { effort: effort.to_s } if effort.present?
         apply_options(params, options)
       end
 
-      def default_effort_for(model)
-        self.class.default_reasoning_effort if model.to_s.match?(REASONING_MODELS)
+      # The agent's `effort` if it set one, else the class default; only for models that reason.
+      def default_effort_for(model, requested = nil)
+        (requested.presence || self.class.default_reasoning_effort) if model.to_s.match?(REASONING_MODELS)
       end
 
       # History to items. The app's messages are plain role/content; what the loop adds is already items (our own
