@@ -35,7 +35,10 @@ class ActiveAITraceIdsTest < ActiveSupport::TestCase
     assert_equal ["lookup"], requests.first[:tools].map { |tool| tool[:name] }
     assert_not requests.last.key?(:system), "settings go out once per stream, on its first request"
     assert_equal requests.first[:messages].size, requests.last[:messages_before]
-    assert_equal %w[assistant tool], requests.last[:messages].map { |m| m[:role].to_s }, "a later request carries only what is new"
+    later = requests.last[:messages]
+    assert_equal 2, later.size, "a later request carries only what is new: the turn the model took, and the tool's result"
+    assert later.first.key?(:openai_items)
+    assert_equal "function_call_output", later.last[:type]
 
     complete = events.find { |name, _| name == "agent_complete" }.last
     tool     = events.find { |name, _| name == "tool_call" }.last

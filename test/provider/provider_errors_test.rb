@@ -24,6 +24,9 @@ class ProviderErrorsTest < ActiveSupport::TestCase
     provider = provider_class.new
     client = Object.new
     client.define_singleton_method(:chat) { |**| raise error }
+    responses = Object.new
+    responses.define_singleton_method(:create) { |**| raise error }
+    client.define_singleton_method(:responses) { responses }
     provider.instance_variable_set(:@client, client)
     provider
   end

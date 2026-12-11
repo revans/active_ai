@@ -8,44 +8,46 @@ require "json"
 
 module ActiveAI
   module Provider
+    # OpenAI over /v1/responses, the only OpenAI endpoint ActiveAI speaks. OpenAI's newest models (GPT-6 Astra, the
+    # 5.6 line) refuse function tools on /v1/chat/completions, so there is one wire, not a choice of two. Providers
+    # that still speak chat completions (xAI) inherit from Provider::ChatCompletions instead.
+    #
+    # What differs from chat completions, and where ActiveAI hides it:
+    #   * the system prompt is `instructions`, and `max_tokens` is `max_output_tokens` (reasoning tokens count);
+    #   * history is a list of items: messages, `function_call`s the model made, and `function_call_output`s we send back;
+    #   * `store: false`: OpenAI keeps no copy of the conversation. The items a turn returns (reasoning included, as
+    #     encrypted content) are replayed by the agent loop on the next call of the same answer, so a tool call keeps
+    #     its reasoning. Nothing is carried from one answer to the next except the text the app sends again;
+    #   * the stream is a sequence of typed events, turned back into the strings and tool events agents already handle.
+    #
+    # Reasoning effort: `provider_options openai: { reasoning_effort: "high" }` (or `reasoning: { effort: "high" }`) on an
+    # agent, or in `request_options` for one call. With neither, models that reason (the gpt-5 and gpt-6 lines, o-series)
+    # get DEFAULT_REASONING_EFFORT ("low", changeable with `ActiveAI::Provider::OpenAI.default_reasoning_effort =`; nil
+    # sends none). Models that do not reason are never sent one. `reasoning_effort: nil` sends no effort at all.
     class OpenAI < Base
-      # OpenAI's current models (gpt-5.x, o-series) reject `max_tokens` and require `max_completion_tokens`,
-      # which also counts any reasoning tokens. OpenAI-compatible providers that inherit from this class
-      # and still expect `max_tokens` override the constant (see XAI).
-      OUTPUT_LIMIT_PARAMETER = :max_completion_tokens
-      FINISH_REASONS = {
-        "stop" => :complete, "length" => :truncated, "tool_calls" => :tool_use, "function_call" => :tool_use,
-        "content_filter" => :refused
-      }.freeze
-      MODEL_DEFAULTS       = %w[gpt-4.1 gpt-4.1-mini gpt-4.1-nano gpt-4o gpt-4o-mini o4-mini o3-mini o3].freeze
+      MODEL_DEFAULTS = %w[gpt-5.5 gpt-5.4 gpt-5.4-mini gpt-5.4-nano].freeze
+
+      # Models the /models list shows that /v1/responses cannot serve: audio, realtime and speech, images, embeddings,
+      # moderation, the chat-only search model. They are left out of the catalog so nobody picks one.
+      NOT_ON_RESPONSES = /audio|image|live|realtime|transcribe|moderation|embedding|tts|whisper|search|dall-e|sora/i
+      # Models that take `reasoning.effort`. Any other model rejects the parameter, so the default is not sent to it.
+      REASONING_MODELS = /\A(o\d|gpt-5|gpt-6)/
+
+      FINISH_REASONS = { "completed" => :complete, "max_output_tokens" => :truncated, "content_filter" => :refused }.freeze
+
+      # The key under which the agent loop carries the items a turn returned, as one message of its history. build_input
+      # unfolds it into the items again, so the loop (which appends one message per turn) needs no change.
+      ITEMS_KEY = :openai_items
+
+      class_attribute :default_reasoning_effort, default: "low"
 
       def self.model_defaults
         MODEL_DEFAULTS
       end
 
       def self.fetch_models(api_key:)
-        fetch_openai_compatible_models(
-          uri:     URI("https://api.openai.com/v1/models"),
-          api_key: api_key
-        )
-      end
-
-      def self.fetch_openai_compatible_models(uri:, api_key:)
-        http = Net::HTTP.new(uri.host, uri.port)
-        http.use_ssl      = true
-        http.open_timeout = 5
-        http.read_timeout = 10
-
-        request = Net::HTTP::Get.new(uri)
-        request["Authorization"] = "Bearer #{api_key}"
-
-        response = http.request(request)
-        return nil unless response.is_a?(Net::HTTPSuccess)
-
-        model_ids(JSON.parse(response.body).fetch("data"))
-      rescue StandardError
-        # Never log provider bodies or exception messages containing credentials.
-        nil
+        ids = fetch_openai_compatible_models(uri: URI("https://api.openai.com/v1/models"), api_key: api_key)
+        ids&.grep_v(NOT_ON_RESPONSES)
       end
 
       attr_reader :last_usage
@@ -55,245 +57,230 @@ module ActiveAI
       # Everything the model said in its last call, in order. A turn that also asks for a tool has text too.
       def last_text;              @last_text.to_s; end
 
+      # A turn that stopped to run tools finished with :tool_use; otherwise OpenAI's own status and reason decide.
+      def last_finish_reason
+        return :tool_use if last_tool_calls.any? && last_refusal.blank? && last_raw_finish_reason.to_s == "completed"
+
+        super
+      end
+
       def call(canonical)
-        @last_tool_calls        = []
-        @last_assistant_content = []
-        @last_text              = ""
-        @last_model = @last_raw_finish_reason = @last_refusal = @last_raw = nil
-        response    = client.chat(parameters: build_params(canonical))
-        @last_raw   = captured_raw { response }
-        @last_usage = extract_usage_from_response(response)
-        @last_model             = response["model"]
-        @last_raw_finish_reason = response.dig("choices", 0, "finish_reason")
-        @last_refusal           = response.dig("choices", 0, "message", "refusal").presence
-        (@last_text = response.dig("choices", 0, "message", "content"))
+        reset_last_call
+        response  = client.responses.create(parameters: build_params(canonical))
+        @last_raw = captured_raw { response }
+        settle(response, Array(response["output"]))
+        raise_failed(response)
+        @last_text
       rescue ::OpenAI::Error, Faraday::Error => provider_error
         raise provider_error_from(provider_error)
       end
 
       def stream(canonical, &block)
-        @last_tool_calls        = []
-        @last_assistant_content = []
-        @last_text              = ""
-        @last_model = @last_raw_finish_reason = @last_refusal = nil
-        accumulator = {}
+        reset_last_call
         @tool_progress = canonical[:tool_progress]
-        @last_raw = ActiveAI.capture_raw? ? [] : nil # filled as chunks arrive, so a stream that breaks keeps what came before
+        @last_raw      = ActiveAI.capture_raw? ? [] : nil # filled as events arrive, so a stream that breaks keeps what came before
+        state          = { calls: {}, items: {}, response: nil, text: +"", refusal: +"" }
+        params         = build_params(canonical)
 
-        params = build_params(canonical).merge(
-          stream:         proc { |chunk, _| @last_raw&.push(chunk); handle_chunk(chunk, accumulator, &block) },
-          stream_options: { include_usage: true }
-        )
+        begin
+          client.responses.create(parameters: params.merge(stream: proc { |event, _| @last_raw&.push(event); handle_event(event, state, &block) }))
+        rescue ::OpenAI::Error, Faraday::Error => provider_error
+          raise explain_rejection(provider_error_from(provider_error), provider_error, params)
+        end
 
-        client.chat(parameters: params)
-        @last_text  = accumulator["text"].to_s
-        @last_usage = normalize_usage(accumulator)
-        record_streamed_facts(accumulator)
-        finalize_tool_calls(accumulator)
-      rescue ::OpenAI::Error, Faraday::Error => provider_error
-        raise provider_error_from(provider_error)
+        response = state[:response] or raise ActiveAI::ProviderError, "OpenAI: the response stream ended before the answer was finished"
+        settle(response, state[:items].sort.map(&:last).presence || Array(response["output"]), text: state[:text], refusal: state[:refusal])
+        raise_failed(response)
+        @last_text
       end
 
-      # Formats the OpenAI assistant turn for the agentic loop history.
-      # OpenAI requires: { role: "assistant", content: nil, tool_calls: [...] }
-      # Anthropic uses:  { role: "assistant", content: [{ type: "tool_use", ... }] }
-      # Sending Anthropic format to OpenAI → 400 Bad Request.
-      def format_assistant_turn(_assistant_content, tool_calls)
-        openai_calls = tool_calls.map { |tc|
-          {
-            "id"       => tc[:id],
-            "type"     => "function",
-            "function" => { "name" => tc[:name], "arguments" => tc[:input].to_json }
-          }
-        }
-        # What the model said before asking for the tool goes back with it, so on the next turn it knows it already said it.
-        { role: "assistant", content: last_text.presence, tool_calls: openai_calls }
+      # The items this turn returned (reasoning, the text, the tool calls), as the one history message that carries
+      # them into the next request of the same answer.
+      def format_assistant_turn(assistant_content, _tool_calls)
+        { ITEMS_KEY => Array(assistant_content) }
       end
 
-      # Formats tool results as individual role:tool messages for OpenAI.
-      # OpenAI wants one message per result; Anthropic bundles them in role:user.
       def format_tool_result_messages(tool_results)
-        tool_results.map { |tr|
-          { role: "tool", tool_call_id: tr[:tool_use_id], content: tr[:content] }
-        }
+        tool_results.map { |tr| { type: "function_call_output", call_id: tr[:tool_use_id], output: tr[:content].to_s } }
       end
 
       private
 
+      def reset_last_call
+        @last_tool_calls        = []
+        @last_assistant_content = []
+        @last_text              = ""
+        @last_model = @last_raw_finish_reason = @last_refusal = @last_raw = nil
+      end
+
       def build_params(canonical)
-        # Combine system prompt + skills + source files into a single system message.
-        # OpenAI doesn't support separate blocks with cache_control — cacheable hints are ignored.
-        parts = [canonical[:system].to_s.presence]
-
+        # System prompt + skills + source files go in as one block of instructions: OpenAI has no separate cache-marked blocks.
+        parts = [ canonical[:system].to_s.presence ]
         Array(canonical[:skills]).each { |skill| parts << skill[:content] }
-
         if canonical[:source_files].any?
-          file_text = canonical[:source_files].map { |source_file|
-            "=== #{source_file.name} ===\n#{source_file.content}"
-          }.join("\n\n")
-          parts << file_text
+          parts << canonical[:source_files].map { |source_file| "=== #{source_file.name} ===\n#{source_file.content}" }.join("\n\n")
         end
+        instructions = parts.compact.join("\n\n")
 
-        system_content = parts.compact.join("\n\n")
+        params = { model: canonical[:model], input: build_input(canonical[:messages]), store: false }
+        params[:instructions] = instructions if instructions.present?
 
-        messages = []
-        messages << { role: "system", content: system_content } if system_content.present?
-        messages.concat(canonical[:messages])
-
-        params = {
-          model:    canonical[:model],
-          messages: messages
-        }
         # No limit, or :unlimited, sends no limit parameter: the model writes up to its own maximum.
         limit = canonical[:max_tokens]
-        params[self.class::OUTPUT_LIMIT_PARAMETER] = limit unless limit.nil? || limit == ActiveAI::UNLIMITED
+        params[:max_output_tokens] = limit unless limit.nil? || limit == ActiveAI::UNLIMITED
 
-        # Convert Anthropic-format tool definitions to OpenAI format.
-        # Anthropic uses `input_schema:`; OpenAI wraps each tool in
-        # { type: "function", function: { name:, description:, parameters: } }.
         tools = Array(canonical[:tools])
         if tools.any?
-          params[:tools] = tools.map { |t|
-            {
-              type:     "function",
-              function: {
-                name:        t[:name],
-                description: t[:description],
-                parameters:  t[:input_schema] || { type: "object", properties: {}, required: [] }
-              }
-            }
+          params[:tools] = tools.map { |tool|
+            { type: "function", name: tool[:name], description: tool[:description], strict: false,
+              parameters: tool[:input_schema] || { type: "object", properties: {}, required: [] } }
           }
         end
 
         if (schema = canonical[:response_schema])
-          params[:response_format] = {
-            type: "json_schema",
-            json_schema: { name: schema[:name], schema: schema[:schema], strict: schema.fetch(:strict, true) }.merge(schema.slice(:description))
-          }
+          params[:text] = { format: { type: "json_schema", name: schema[:name], schema: schema[:schema], strict: schema.fetch(:strict, true) }.merge(schema.slice(:description)) }
         end
 
-        apply_options(params, canonical[:options])
+        options = Hash(canonical[:options]).symbolize_keys
+        effort  = options.key?(:reasoning_effort) ? options.delete(:reasoning_effort) : (default_effort_for(canonical[:model]) unless options.key?(:reasoning))
+        params[:reasoning] = { effort: effort.to_s } if effort.present?
+        apply_options(params, options)
       end
 
-      # stop_reason and usage arrive on DIFFERENT chunks in OpenAI streaming:
-      #   - Mid-stream chunks:   choices[0].delta.content = text, usage = null
-      #   - Penultimate chunk:   choices[0].finish_reason = "stop"/"length", usage = null
-      #   - Final (usage) chunk: choices = [], usage = { prompt_tokens:, completion_tokens:, ... }
-      #   - Error chunk:         { "error" => { "message" => "...", "type" => "...", "code" => "..." } }
-      #
-      # Error chunks arrive when the API returns an HTTP error (401, 429, 500) formatted as
-      # an SSE data event. Without the guard below, handle_chunk silently ignores them:
-      # choices is [], nothing is yielded, accumulator stays empty, complete returns "".
-      #
-      # We accumulate both into the same hash as they arrive.
-      def handle_chunk(chunk, accumulator, &block)
-        if (error = chunk["error"])
-          code    = error["code"] || error["type"] || "unknown"
-          message = error["message"] || "Unknown provider error"
-          raise ActiveAI::ProviderError, "OpenAI error (#{code}): #{message}"
-        end
+      def default_effort_for(model)
+        self.class.default_reasoning_effort if model.to_s.match?(REASONING_MODELS)
+      end
 
-        choices = chunk["choices"] || []
-        accumulator["model"] = chunk["model"] if chunk["model"].present?
-
-        content = choices.dig(0, "delta", "content")
-        if content.present?
-          accumulator["text"] = "#{accumulator["text"]}#{content}"
-          yield content
-        end
-
-        if (refusal = choices.dig(0, "delta", "refusal")).present?
-          accumulator["refusal"] = "#{accumulator["refusal"]}#{refusal}"
-        end
-
-        # Accumulate tool_call deltas — OpenAI sends the tool call across multiple
-        # chunks, like a jigsaw puzzle: first chunk names the tool, subsequent
-        # chunks deliver argument fragments that must be concatenated.
-        tool_calls_delta = choices.dig(0, "delta", "tool_calls")
-        if tool_calls_delta
-          accumulator["tool_calls"] ||= {}
-          tool_calls_delta.each do |delta|
-            idx = delta["index"] || 0
-            tc  = accumulator["tool_calls"][idx] ||= {
-              "id"       => nil,
-              "type"     => "function",
-              "function" => { "name" => nil, "arguments" => "" }
-            }
-            first_name = tc["function"]["name"].nil? && delta.dig("function", "name")
-            tc["id"]                    = delta["id"]                     if delta["id"]
-            tc["type"]                  = delta["type"]                   if delta["type"]
-            tc["function"]["name"]      = delta.dig("function", "name")   if delta.dig("function", "name")
-            tc["function"]["arguments"] += delta.dig("function", "arguments").to_s
-            next unless @tool_progress
-
-            # Only when the caller asked (stream(tool_progress: true)): the model has begun a tool call, and how much of it has arrived.
-            yield({ tool_started: { id: tc["id"], name: tc["function"]["name"] } }) if first_name
-            yield({ tool_progress: { id: tc["id"], name: tc["function"]["name"], characters: tc["function"]["arguments"].length } }) if delta.dig("function", "arguments").present?
+      # History to items. The app's messages are plain role/content; what the loop adds is already items (our own
+      # carried turns, and function_call_output).
+      def build_input(messages)
+        Array(messages).flat_map do |message|
+          if message.key?(ITEMS_KEY)
+            message[ITEMS_KEY]
+          elsif message.key?(:type) || message.key?("type")
+            [ message ]
+          else
+            role = (message[:role] || message["role"]).to_s
+            [ { role: role, content: content_for(role, message[:content] || message["content"]) } ]
           end
         end
+      end
 
-        finish_reason = choices.dig(0, "finish_reason")
-        accumulator["finish_reason"] = finish_reason if finish_reason
+      def content_for(role, content)
+        return content unless content.is_a?(Array)
 
-        if chunk["usage"]
-          accumulator.merge!(chunk["usage"])
-          accumulator["id"] = chunk["id"]
+        content.map do |part|
+          type = part[:type] || part["type"]
+          next part unless type.to_s == "text"
+
+          { type: (role == "assistant" ? "output_text" : "input_text"), text: part[:text] || part["text"] }
         end
       end
 
-      # Populates @last_tool_calls and @last_assistant_content from the accumulator
-      # after streaming completes. Arguments arrive as a JSON string and are parsed
-      # here so callers always get a Hash, never a raw JSON string.
-      def finalize_tool_calls(accumulator)
-        raw_calls = accumulator["tool_calls"]
-        if raw_calls&.any?
-          tool_calls = raw_calls.sort_by { |idx, _| idx }.map { |_, tc| tc }
-          @last_tool_calls = tool_calls.map { |tc|
-            {
-              id:    tc["id"],
-              name:  tc.dig("function", "name"),
-              input: begin
-                JSON.parse(tc.dig("function", "arguments") || "{}")
-              rescue JSON::ParserError
-                {}
-              end
-            }
-          }
-          @last_assistant_content = @last_tool_calls.dup
-        else
-          @last_tool_calls        = []
-          @last_assistant_content = []
+      # One typed event of the stream. Text goes to the caller as it arrives; so does the start and growth of a tool call
+      # when the caller asked (stream(tool_progress: true)). The finished items are kept to be replayed.
+      def handle_event(event, state)
+        case event["type"]
+        when "error"
+          raise stream_error(event["message"], event["code"], event["param"], event["type"])
+        when "response.failed"
+          failure = event.dig("response", "error") || {}
+          raise stream_error(failure["message"], failure["code"], nil, "response.failed")
+        when "response.output_item.added"
+          item = event["item"] || {}
+          if item["type"] == "function_call"
+            state[:calls][event["output_index"]] = { id: item["call_id"], name: item["name"], arguments: +item["arguments"].to_s }
+            yield({ tool_started: { id: item["call_id"], name: item["name"] } }) if @tool_progress
+          end
+        when "response.function_call_arguments.delta"
+          call = state[:calls][event["output_index"]]
+          if call
+            call[:arguments] << event["delta"].to_s
+            yield({ tool_progress: { id: call[:id], name: call[:name], characters: call[:arguments].length } }) if @tool_progress && event["delta"].present?
+          end
+        when "response.output_text.delta"
+          if event["delta"].present?
+            state[:text] << event["delta"]
+            yield event["delta"]
+          end
+        when "response.refusal.delta"
+          state[:refusal] << event["delta"].to_s
+        when "response.output_item.done"
+          state[:items][event["output_index"]] = event["item"]
+        when "response.completed", "response.incomplete"
+          state[:response] = event["response"]
         end
       end
 
-      # In structured-output mode the model can decline instead of answering; OpenAI reports that in a
-      # separate `refusal` field and leaves the content empty. That is something the model did, so it is
-      # reported as finish_reason :refused with the text in last_refusal, not raised.
-      def record_streamed_facts(accumulator)
-        @last_model             = accumulator["model"]
-        @last_raw_finish_reason = accumulator["finish_reason"]
-        @last_refusal           = accumulator["refusal"].presence
+      def stream_error(message, code, param, type)
+        text = clean_message(message.presence || "Unknown provider error")
+        ActiveAI::ProviderError.new("OpenAI error (#{code || type}): #{text}", provider_message: text, code: code, param: param, type: type)
       end
 
-      def extract_usage_from_response(response)
-        raw_usage = response["usage"] || {}
-        normalize_usage(raw_usage.merge(
-          "finish_reason" => response.dig("choices", 0, "finish_reason"),
-          "id"            => response["id"]
-        ))
-      end
-
-      def normalize_usage(raw)
-        return nil if raw.empty?
-        {
-          input_tokens:          raw["prompt_tokens"].to_i,
-          output_tokens:         raw["completion_tokens"].to_i,
-          cache_creation_tokens: 0,
-          cache_read_tokens:     raw.dig("prompt_tokens_details", "cached_tokens").to_i,
-          reasoning_tokens:      raw.dig("completion_tokens_details", "reasoning_tokens"),
-          stop_reason:           raw["finish_reason"],
-          provider_request_id:   raw["id"]
+      # Fills the readers from the finished response and its items.
+      # A stream passes the text and refusal it already collected from the deltas; a blocking call reads them from the items.
+      def settle(response, items, text: nil, refusal: nil)
+        @last_assistant_content = items
+        parts                   = items.select { |item| item["type"] == "message" }.flat_map { |item| Array(item["content"]) }
+        @last_text              = text || parts.select { |part| part["type"] == "output_text" }.map { |part| part["text"].to_s }.join
+        @last_refusal           = (refusal || parts.select { |part| part["type"] == "refusal" }.map { |part| part["refusal"].to_s }.join).presence
+        @last_tool_calls        = items.select { |item| item["type"] == "function_call" }.map { |item|
+          { id: item["call_id"], name: item["name"], input: parse_arguments(item["arguments"]) }
         }
+        @last_model             = response["model"]
+        @last_raw_finish_reason = response["status"] == "incomplete" ? response.dig("incomplete_details", "reason") : response["status"]
+        @last_usage             = normalize_usage(response)
+      end
+
+      def raise_failed(response)
+        return unless response["status"] == "failed" || response["error"].present?
+
+        failure = response["error"] || {}
+        raise stream_error(failure["message"], failure["code"], nil, "response.failed")
+      end
+
+      def parse_arguments(arguments)
+        JSON.parse(arguments.presence || "{}")
+      rescue JSON::ParserError
+        {}
+      end
+
+      def normalize_usage(response)
+        usage = response["usage"]
+        return nil if usage.blank?
+
+        {
+          input_tokens:          usage["input_tokens"].to_i,
+          output_tokens:         usage["output_tokens"].to_i,
+          cache_creation_tokens: usage.dig("input_tokens_details", "cache_write_tokens").to_i,
+          cache_read_tokens:     usage.dig("input_tokens_details", "cached_tokens").to_i,
+          reasoning_tokens:      usage.dig("output_tokens_details", "reasoning_tokens"),
+          stop_reason:           @last_raw_finish_reason,
+          provider_request_id:   response["id"]
+        }
+      end
+
+      # While streaming, the HTTP client hands the error body over in pieces and the exception keeps only the first
+      # one, so a rejected request often reads "status 400" or a sentence cut off in the middle. A rejection (a 4xx
+      # that is not a timeout or a rate limit) happens before any text is written, so the same request is sent once
+      # more, not streamed and limited to a few tokens, to get OpenAI's whole explanation. If that is accepted after
+      # all, or fails differently, the first error stands.
+      def explain_rejection(error, provider_error, params)
+        return error unless error.status && error.status.between?(400, 499) && ![ 408, 429 ].include?(error.status)
+        return error if error.type || error.code || error.param # the first chunk already carried the structured fields
+
+        _, body = http_details(provider_error)
+        return error if body.is_a?(Hash)
+
+        begin
+          client.responses.create(parameters: params.except(:stream).merge(max_output_tokens: 16))
+          error
+        rescue ::OpenAI::Error, Faraday::Error => again
+          full = provider_error_from(again)
+          full.status == error.status ? full : error
+        end
+      rescue StandardError
+        error
       end
 
       def client

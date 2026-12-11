@@ -25,7 +25,7 @@ class ResponseDocsTest < ActiveSupport::TestCase
 
   test "the usage table lists every key a provider reports" do
     usage_keys = DOC[/### `usage`.*?(?=\nCounts are summed)/m].scan(/^\| `(\w+)` \|/).flatten
-    openai = ActiveAI::Provider::OpenAI.new.send(:normalize_usage, { "prompt_tokens" => 1 }).keys.map(&:to_s)
+    openai = ActiveAI::Provider::OpenAI.new.send(:normalize_usage, { "usage" => { "input_tokens" => 1 } }).keys.map(&:to_s)
     assert_equal openai.sort, usage_keys.sort
   end
 

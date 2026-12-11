@@ -126,7 +126,7 @@ end
 
 | Provider | Parameter | `:unlimited` |
 |---|---|---|
-| OpenAI | `max_completion_tokens` | Omitted: the model writes up to its own maximum. |
+| OpenAI | `max_output_tokens` | Omitted: the model writes up to its own maximum. |
 | xAI | `max_tokens` | Omitted. |
 | Anthropic | `max_tokens` (required) | The model's own maximum output, read from Anthropic's models API (128000 for the Claude 5 family) and remembered per model; a conservative 32000 is used if the lookup fails. |
 
@@ -159,9 +159,9 @@ SummaryAgent.new(message: "Summarize this.").complete_structured
 
 | Provider | Mechanism | Notes |
 |---|---|---|
-| OpenAI | `response_format: json_schema` | `strict: true` by default, which requires `additionalProperties: false` and every property in `required`; pass `strict: false` to relax. A refusal comes back as a `Response` with `finish_reason: :refused`. |
+| OpenAI | `text.format: json_schema` (`/v1/responses`) | `strict: true` by default, which requires `additionalProperties: false` and every property in `required`; pass `strict: false` to relax. A refusal comes back as a `Response` with `finish_reason: :refused`. |
 | Anthropic | `output_config.format` (native structured outputs) | Works on every Claude model tried (Haiku, Sonnet, Opus, Fable, 4.x and 5.x). `name`, `description` and `strict` are ignored. Still validate what comes back. Not tried together with `tools`. |
-| xAI | `response_format: json_schema` (inherited) | Not covered by the live contract tests. |
+| xAI | `response_format: json_schema` (chat completions) | Not covered by the live contract tests. |
 
 `complete_structured` raises `ActiveAI::StructuredOutputError` (with `#raw`) if the text is not a JSON object, saying so when
 the answer was cut off at the token limit, and

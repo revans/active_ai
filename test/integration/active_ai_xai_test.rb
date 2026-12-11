@@ -1,4 +1,5 @@
 require "test_helper"
+require "support/fake_openai_agent"
 
 # Adversarial XAI provider tests.
 # Covers: error chunk handling, model resolution, stream_options omission,
@@ -174,15 +175,15 @@ class XAIAdversarialTest < ActiveSupport::TestCase
     assert_respond_to captured[:stream], :call
   end
 
-  test "openai stream params include stream_options (contrast with xai)" do
+  test "openai streams over /v1/responses, where there is no stream_options (contrast with xai on chat)" do
     provider = ActiveAI::Provider::OpenAI.new
-    captured = nil
-    fake_client = Object.new
-    fake_client.define_singleton_method(:chat) { |parameters:| captured = parameters }
-    provider.instance_variable_set(:@client, fake_client)
-    provider.stream(canonical.merge(model: "gpt-4.1")) { }
-    assert captured.key?(:stream_options),
-      "OpenAI stream must include stream_options (contrast: XAI must not)"
+    seen = []
+    provider.instance_variable_set(:@client, FakeOpenAIAgent.client([ [ FakeOpenAIAgent.text_chunks("hi") + FakeOpenAIAgent.stop_chunks, nil ] ], seen: seen))
+    provider.stream(canonical.merge(model: "gpt-5.5")) { }
+    assert_respond_to seen.last[:stream], :call
+    refute seen.last.key?(:stream_options)
+    refute seen.last.key?(:messages), "responses takes :input, not :messages"
+    assert seen.last.key?(:input)
   end
 
   # ── (10) XAI last_tool_calls / last_assistant_content ────────────────────────
@@ -258,16 +259,9 @@ class XAIAdversarialTest < ActiveSupport::TestCase
   test "openai provider also responds to last_tool_calls (same fix)" do
     # OpenAI has the same gap — test that the fix covers both.
     provider = ActiveAI::Provider::OpenAI.new
-    fake_client = Object.new
-    fake_client.define_singleton_method(:chat) do |parameters:|
-      parameters[:stream].call({
-        "choices" => [{ "delta" => { "content" => "hi" }, "finish_reason" => nil }],
-        "usage"   => nil
-      }, nil)
-    end
-    provider.instance_variable_set(:@client, fake_client)
+    provider.instance_variable_set(:@client, FakeOpenAIAgent.client([ [ FakeOpenAIAgent.text_chunks("hi") + FakeOpenAIAgent.stop_chunks, nil ] ]))
 
-    provider.stream({ model: "gpt-4.1", max_tokens: 512, system: "test",
+    provider.stream({ model: "gpt-5.5", max_tokens: 512, system: "test",
                       skills: [], source_files: [], messages: [{ role: "user", content: "hi" }],
                       cacheable: {} }) { }
 
@@ -279,14 +273,9 @@ class XAIAdversarialTest < ActiveSupport::TestCase
   # XAI call() path also needs last_tool_calls / last_assistant_content
   test "openai provider responds to last_tool_calls after call()" do
     provider    = ActiveAI::Provider::OpenAI.new
-    fake_client = Object.new
-    fake_client.define_singleton_method(:chat) do |parameters:|
-      { "choices" => [{ "message" => { "content" => "reply" }, "finish_reason" => "stop" }],
-        "usage" => { "prompt_tokens" => 5, "completion_tokens" => 1 }, "id" => "oai-1" }
-    end
-    provider.instance_variable_set(:@client, fake_client)
+    provider.instance_variable_set(:@client, FakeOpenAIAgent.blocking_client(FakeOpenAIAgent.reply("reply", id: "oai-1")))
 
-    provider.call({ model: "gpt-4.1", max_tokens: 512, system: "test",
+    provider.call({ model: "gpt-5.5", max_tokens: 512, system: "test",
                     skills: [], source_files: [], messages: [{ role: "user", content: "hi" }],
                     cacheable: {} })
 

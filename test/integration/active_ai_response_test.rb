@@ -1,4 +1,5 @@
 require "test_helper"
+require "support/fake_openai_agent"
 
 # The unified Response envelope: the same fields, in the same vocabulary, whichever provider answered.
 # Providers are the real classes with fake SDK clients, so the finish-reason mapping and the
@@ -10,15 +11,15 @@ class ResponseEnvelopeTest < ActiveSupport::TestCase
 
   # ── fakes ────────────────────────────────────────────────────────────────────
 
-  def openai_provider(text: '{"answer":"ok"}', finish: "stop", model: "gpt-x-2026-01-01", reasoning: 7, refusal: nil, request_id: "chatcmpl-1")
-    chunks = []
-    chunks << { "model" => model, "choices" => [ { "delta" => { "content" => text } } ] } if text
-    chunks << { "model" => model, "choices" => [ { "delta" => { "refusal" => refusal } } ] } if refusal
-    chunks << { "model" => model, "choices" => [ { "delta" => {}, "finish_reason" => finish } ] }
-    chunks << { "model" => model, "id" => request_id, "choices" => [], "usage" => { "prompt_tokens" => 11, "completion_tokens" => 9, "completion_tokens_details" => { "reasoning_tokens" => reasoning } } }
-    client = Object.new
-    client.define_singleton_method(:chat) { |parameters:| chunks.each { |chunk| parameters[:stream].call(chunk, nil) } }
-    ActiveAI::Provider::OpenAI.new.tap { |provider| provider.instance_variable_set(:@client, client) }
+  # `finish` is OpenAI's own word: "completed", or why an unfinished response stopped ("max_output_tokens", "content_filter").
+  def openai_provider(text: '{"answer":"ok"}', finish: "completed", model: "gpt-x-2026-01-01", reasoning: 7, refusal: nil, request_id: "resp_1")
+    events = []
+    events << { "type" => "response.output_text.delta", "delta" => text } if text
+    events << { "type" => "response.refusal.delta", "delta" => refusal } if refusal
+    usage = { "input_tokens" => 11, "output_tokens" => 9, "output_tokens_details" => { "reasoning_tokens" => reasoning } }
+    unfinished = finish == "completed" ? {} : { status: "incomplete", incomplete_reason: finish }
+    events << FakeOpenAIAgent.completed(usage: usage, model: model, id: request_id, **unfinished)
+    ActiveAI::Provider::OpenAI.new.tap { |provider| provider.instance_variable_set(:@client, FakeOpenAIAgent.client([ [ events, nil ] ])) }
   end
 
   Block = Struct.new(:type, :text)
@@ -48,8 +49,7 @@ class ResponseEnvelopeTest < ActiveSupport::TestCase
   # ── finish reasons: every word each provider uses, in one vocabulary ─────────
 
   test "OpenAI's finish reasons map onto the unified vocabulary" do
-    { "stop" => :complete, "length" => :truncated, "tool_calls" => :tool_use, "function_call" => :tool_use,
-      "content_filter" => :refused, "something_new" => :other }.each do |raw, expected|
+    { "completed" => :complete, "max_output_tokens" => :truncated, "content_filter" => :refused, "something_new" => :other }.each do |raw, expected|
       provider = openai_provider(finish: raw)
       provider.stream(model: "m", max_tokens: 1, system: "s", skills: [], source_files: [], messages: [ { role: "user", content: "x" } ], cacheable: {}) { }
       assert_equal expected, provider.last_finish_reason, "OpenAI #{raw.inspect}"
@@ -87,9 +87,7 @@ class ResponseEnvelopeTest < ActiveSupport::TestCase
 
   test "blocking calls capture the served model and finish reason too" do
     provider = ActiveAI::Provider::OpenAI.new
-    client = Object.new
-    client.define_singleton_method(:chat) { |parameters:| { "model" => "gpt-served", "id" => "c1", "choices" => [ { "finish_reason" => "length", "message" => { "content" => "partial" } } ], "usage" => { "prompt_tokens" => 1, "completion_tokens" => 2 } } }
-    provider.instance_variable_set(:@client, client)
+    provider.instance_variable_set(:@client, FakeOpenAIAgent.blocking_client(FakeOpenAIAgent.reply("partial", model: "gpt-served", id: "c1", status: "incomplete", incomplete_reason: "max_output_tokens", usage: { "input_tokens" => 1, "output_tokens" => 2 })))
     provider.call(model: "m", max_tokens: 1, system: "s", skills: [], source_files: [], messages: [ { role: "user", content: "x" } ], cacheable: {})
     assert_equal "gpt-served", provider.last_model
     assert_equal :truncated, provider.last_finish_reason
@@ -122,18 +120,18 @@ class ResponseEnvelopeTest < ActiveSupport::TestCase
   end
 
   test "a truncated answer is a response, not an error, and says so on both providers" do
-    { openai: openai_provider(text: "1, 2, 3, 4", finish: "length"), anthropic: anthropic_provider(text: "1, 2, 3, 4", stop_reason: :max_tokens) }.each do |name, provider|
+    { openai: openai_provider(text: "1, 2, 3, 4", finish: "max_output_tokens"), anthropic: anthropic_provider(text: "1, 2, 3, 4", stop_reason: :max_tokens) }.each do |name, provider|
       response = nil
       assert_nothing_raised { response = agent_for(provider, name).generate }
       assert response.truncated?
       assert_equal :truncated, response.finish_reason
       assert_equal "1, 2, 3, 4", response.text, "the partial text is still there for the app to use"
-      assert_includes %w[length max_tokens], response.raw_finish_reason
+      assert_includes %w[max_output_tokens max_tokens], response.raw_finish_reason
     end
   end
 
   test "an empty truncated answer (the limit spent on hidden thinking) is still a clear response" do
-    response = agent_for(openai_provider(text: nil, finish: "length", reasoning: 20), :openai).generate
+    response = agent_for(openai_provider(text: nil, finish: "max_output_tokens", reasoning: 20), :openai).generate
     assert response.truncated?
     assert_equal "", response.text
     assert_equal 20, response.usage[:reasoning_tokens]
@@ -149,7 +147,7 @@ class ResponseEnvelopeTest < ActiveSupport::TestCase
   end
 
   test "structured data is parsed only for a finished answer" do
-    truncated = agent_for(openai_provider(text: '{"answer": "ok and then', finish: "length"), :openai, schema: SCHEMA).generate
+    truncated = agent_for(openai_provider(text: '{"answer": "ok and then', finish: "max_output_tokens"), :openai, schema: SCHEMA).generate
     assert_nil truncated.data
     assert_nil truncated.data_error, "the finish reason is the explanation, not a JSON error"
 
@@ -212,7 +210,7 @@ class ResponseEnvelopeTest < ActiveSupport::TestCase
   end
 
   test "complete is unchanged: it still returns the text, truncated or not, without raising" do
-    assert_equal "1, 2", agent_for(openai_provider(text: "1, 2", finish: "length"), :openai).complete
+    assert_equal "1, 2", agent_for(openai_provider(text: "1, 2", finish: "max_output_tokens"), :openai).complete
   end
 
   test "last_response holds the most recent response" do

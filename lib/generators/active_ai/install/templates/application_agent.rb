@@ -7,7 +7,7 @@ class ApplicationAgent < ActiveAI::Agent::Base
   # Override per-agent with: model "claude-opus-4-8", max_tokens: 4096
   PROVIDER_MODEL_DEFAULTS = {
     anthropic: "claude-sonnet-4-6",
-    openai:    "gpt-4.1",
+    openai:    "gpt-5.5",
     xai:       "grok-3"
   }.freeze
 

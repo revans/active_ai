@@ -311,7 +311,7 @@ class OpenAIProviderTest < ActiveSupport::TestCase
 
   def canonical
     {
-      model:        "gpt-4.1",
+      model:        "gpt-5.5",
       max_tokens:   1024,
       system:       "test system",
       skills:       [],
@@ -321,9 +321,12 @@ class OpenAIProviderTest < ActiveSupport::TestCase
     }
   end
 
+  # A client whose `responses.create` runs the given block, as ruby-openai's does.
   def stub_openai_chat(provider, &impl)
+    responses = Object.new
+    responses.define_singleton_method(:create, &impl)
     fake_client = Object.new
-    fake_client.define_singleton_method(:chat, &impl)
+    fake_client.define_singleton_method(:responses) { responses }
     provider.instance_variable_set(:@client, fake_client)
   end
 
@@ -395,14 +398,7 @@ class OpenAIProviderTest < ActiveSupport::TestCase
 
   test "openai 401 error chunk during streaming raises ProviderError" do
     provider = ActiveAI::Provider::OpenAI.new
-    stub_openai_streaming_error_chunk(provider, {
-      "error" => {
-        "message" => "Incorrect API key provided.",
-        "type"    => "invalid_request_error",
-        "param"   => nil,
-        "code"    => "invalid_api_key"
-      }
-    })
+    stub_openai_streaming_error_chunk(provider, { "type" => "error", "message" => "Incorrect API key provided.", "param"   => nil, "code"    => "invalid_api_key" })
 
     raised = assert_raises(ActiveAI::ProviderError,
       "401 error chunk must raise ProviderError, not silently produce empty string") do
@@ -414,14 +410,7 @@ class OpenAIProviderTest < ActiveSupport::TestCase
 
   test "openai 429 rate limit error chunk during streaming raises ProviderError" do
     provider = ActiveAI::Provider::OpenAI.new
-    stub_openai_streaming_error_chunk(provider, {
-      "error" => {
-        "message" => "Rate limit reached for requests.",
-        "type"    => "requests",
-        "param"   => nil,
-        "code"    => "rate_limit_exceeded"
-      }
-    })
+    stub_openai_streaming_error_chunk(provider, { "type" => "error", "message" => "Rate limit reached for requests.", "param"   => nil, "code"    => "rate_limit_exceeded" })
 
     raised = assert_raises(ActiveAI::ProviderError,
       "429 rate limit chunk must raise ProviderError") do
@@ -432,14 +421,7 @@ class OpenAIProviderTest < ActiveSupport::TestCase
 
   test "openai 500 server error chunk during streaming raises ProviderError" do
     provider = ActiveAI::Provider::OpenAI.new
-    stub_openai_streaming_error_chunk(provider, {
-      "error" => {
-        "message" => "The server had an error processing your request.",
-        "type"    => "server_error",
-        "param"   => nil,
-        "code"    => nil
-      }
-    })
+    stub_openai_streaming_error_chunk(provider, { "type" => "error", "message" => "The server had an error processing your request.", "param"   => nil, "code"    => nil })
 
     assert_raises(ActiveAI::ProviderError,
       "500 server error chunk must raise ProviderError") do
@@ -450,21 +432,20 @@ class OpenAIProviderTest < ActiveSupport::TestCase
   test "openai error chunk ProviderError message includes code when present, type as fallback" do
     # code nil → falls back to type
     provider = ActiveAI::Provider::OpenAI.new
-    stub_openai_streaming_error_chunk(provider, {
-      "error" => { "message" => "Server error", "type" => "server_error", "code" => nil }
-    })
+    stub_openai_streaming_error_chunk(provider, { "type" => "error", "message" => "Server error", "code" => nil, "param" => nil })
 
     raised = assert_raises(ActiveAI::ProviderError) { provider.stream(canonical) { } }
-    assert_includes raised.message, "server_error",
-      "when code is nil the error type must appear in the ProviderError message"
+    assert_includes raised.message, "Server error",
+      "when code is nil the message itself must still reach the ProviderError"
   end
 
   test "openai normal streaming yields text chunks and does not raise" do
     provider = ActiveAI::Provider::OpenAI.new
     stub_openai_streaming_chunks(provider, [
-      { "choices" => [{ "delta" => { "content" => "Hello" }, "finish_reason" => nil }], "usage" => nil },
-      { "choices" => [{ "delta" => { "content" => " world" }, "finish_reason" => "stop" }], "usage" => nil },
-      { "choices" => [], "usage" => { "prompt_tokens" => 10, "completion_tokens" => 2 }, "id" => "chatcmpl-xyz" }
+      { "type" => "response.output_text.delta", "delta" => "Hello" },
+      { "type" => "response.output_text.delta", "delta" => " world" },
+      { "type" => "response.completed", "response" => { "id" => "resp_xyz", "status" => "completed", "model" => "m", "output" => [],
+                                                        "usage" => { "input_tokens" => 10, "output_tokens" => 2 } } }
     ])
 
     chunks = []
@@ -474,16 +455,12 @@ class OpenAIProviderTest < ActiveSupport::TestCase
     refute_nil provider.last_usage, "normal streaming must still populate last_usage"
   end
 
-  test "openai client.chat returning nil — stream completes empty with no exception" do
-    # When client.chat returns nil without calling the stream proc at all,
-    # there is no error info to surface — silent empty completion is acceptable.
+  test "openai responses.create returning nil without a finished response raises, not a silent empty answer" do
     provider = ActiveAI::Provider::OpenAI.new
     stub_openai_chat(provider) { |**_| nil }
 
-    chunks = []
-    assert_nothing_raised { provider.stream(canonical) { |c| chunks << c } }
-    assert_empty chunks
-    assert_nil provider.last_usage
+    raised = assert_raises(ActiveAI::ProviderError) { provider.stream(canonical) { } }
+    assert_includes raised.message, "ended before the answer was finished"
   end
 
   test "openai OpenAI::Error in stream raises ProviderError" do

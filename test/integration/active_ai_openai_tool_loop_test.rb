@@ -20,11 +20,13 @@ require "test_helper"
 #   PASS  — existing code handles it correctly
 #   FIX   — a code change was required
 
+require "support/fake_openai_agent"
+
 class OpenAIToolLoopTest < ActiveSupport::TestCase
 
   def canonical(messages: [{ role: "user", content: "go" }], tools: [])
     {
-      model:        "gpt-4.1",
+      model:        "gpt-5.5",
       max_tokens:   1024,
       system:       "test system",
       skills:       [],
@@ -35,56 +37,18 @@ class OpenAIToolLoopTest < ActiveSupport::TestCase
     }
   end
 
-  # Injects a fake client directly onto a provider instance.
-  def stub_openai_chat(provider, &impl)
-    fake_client = Object.new
-    fake_client.define_singleton_method(:chat, &impl)
-    provider.instance_variable_set(:@client, fake_client)
+  # A provider whose responses client replays one list of events per call.
+  def provider_replaying(*turns)
+    provider = ActiveAI::Provider::OpenAI.new
+    provider.instance_variable_set(:@client, FakeOpenAIAgent.client(turns.map { |events| [ events, nil ] }))
+    provider
   end
 
-  # Returns an array of OpenAI streaming chunks that represent one complete
-  # tool call — the same pattern OpenAI's API sends over SSE.
-  # Think of it as the model saying "I want to call TOOL with ARGS" in pieces.
-  def openai_tool_call_chunks(id:, name:, arguments:)
-    [
-      # Chunk 1: establishes the call id and function name
-      { "id" => "chatcmpl-abc", "choices" => [{
-          "delta" => { "content" => nil, "tool_calls" => [{
-            "index" => 0, "id" => id, "type" => "function",
-            "function" => { "name" => name, "arguments" => "" }
-          }] },
-          "finish_reason" => nil
-      }], "usage" => nil },
-      # Chunk 2: delivers argument JSON fragment
-      { "id" => "chatcmpl-abc", "choices" => [{
-          "delta" => { "tool_calls" => [{
-            "index" => 0, "function" => { "arguments" => arguments }
-          }] },
-          "finish_reason" => nil
-      }], "usage" => nil },
-      # Chunk 3: signals the call is complete
-      { "id" => "chatcmpl-abc", "choices" => [{
-          "delta" => {}, "finish_reason" => "tool_calls"
-      }], "usage" => nil },
-      # Chunk 4: usage summary
-      { "id" => "chatcmpl-abc", "choices" => [],
-        "usage" => { "prompt_tokens" => 10, "completion_tokens" => 5 } }
-    ]
-  end
+  def tool_events(name:, arguments:, call_id:) = FakeOpenAIAgent.tool_chunks(name: name, arguments: arguments, call_id: call_id)
 
-  def openai_text_chunks(text, id: "chatcmpl-txt")
-    [
-      { "id" => id, "choices" => [{ "delta" => { "content" => text }, "finish_reason" => nil }], "usage" => nil },
-      { "id" => id, "choices" => [{ "delta" => {}, "finish_reason" => "stop" }], "usage" => nil },
-      { "id" => id, "choices" => [], "usage" => { "prompt_tokens" => 5, "completion_tokens" => 3 } }
-    ]
-  end
+  # ── 1. Tool definition format ────────────────────────────────────────────────
 
-  # ── 1. Tool definition format conversion ────────────────────────────────────
-  # VERDICT: FIX — OpenAI#build_params sent no tools at all.
-  # Anthropic uses input_schema:; OpenAI uses parameters: inside type:"function".
-
-  test "OpenAI build_params converts Anthropic tool definitions to OpenAI format" do
+  test "OpenAI build_params sends tools in the flat responses shape, not strict" do
     provider = ActiveAI::Provider::OpenAI.new
     tool_def = {
       name:         "web_search",
@@ -97,218 +61,128 @@ class OpenAIToolLoopTest < ActiveSupport::TestCase
     }
     params = provider.send(:build_params, canonical(tools: [tool_def]))
 
-    assert params.key?(:tools),
-      "build_params must include :tools in the OpenAI params when tools are present"
     tool = params[:tools].first
-    assert_equal "function", tool[:type],
-      "each tool must be wrapped with type: 'function' — OpenAI rejects bare tool objects"
-    assert_equal "web_search",  tool[:function][:name]
-    assert_equal "Search the web", tool[:function][:description]
-    assert_equal "object", tool[:function][:parameters][:type],
-      "input_schema must be remapped to :parameters — Anthropic and OpenAI use different keys"
-    assert tool[:function][:parameters].key?(:properties)
-    assert tool[:function][:parameters].key?(:required)
+    assert_equal "function", tool[:type]
+    assert_equal "web_search",  tool[:name], "responses tools are flat: name, description and parameters sit beside type"
+    assert_equal "Search the web", tool[:description]
+    assert_equal "object", tool[:parameters][:type], "input_schema is remapped to :parameters"
+    assert tool[:parameters].key?(:required)
+    assert_equal false, tool[:strict], "a tool schema with optional parameters must not be forced strict"
+    refute tool.key?(:function), "the chat-completions wrapper is gone"
   end
 
   test "OpenAI build_params omits :tools key when no tools are declared" do
-    provider = ActiveAI::Provider::OpenAI.new
-    params   = provider.send(:build_params, canonical(tools: []))
-    refute params.key?(:tools),
-      "build_params must not include a :tools key when the canonical has no tools"
+    params = ActiveAI::Provider::OpenAI.new.send(:build_params, canonical(tools: []))
+    refute params.key?(:tools)
   end
 
-  # ── 2. Streaming chunk accumulation ──────────────────────────────────────────
-  # VERDICT: FIX — handle_chunk did not read choices[0].delta.tool_calls.
-  # OpenAI sends tool call data as deltas across multiple chunks, like how a
-  # streaming HTTP response sends body bytes one chunk at a time.
+  # ── 2. Streaming event accumulation ──────────────────────────────────────────
 
-  test "handle_chunk accumulates tool call id and name from first delta chunk" do
-    provider    = ActiveAI::Provider::OpenAI.new
-    accumulator = {}
-    chunk = {
-      "choices" => [{
-        "delta"       => { "tool_calls" => [{ "index" => 0, "id" => "call_xyz",
-                            "type" => "function",
-                            "function" => { "name" => "lookup", "arguments" => "" } }] },
-        "finish_reason" => nil
-      }],
-      "usage" => nil
-    }
-    provider.send(:handle_chunk, chunk, accumulator) { }
-
-    assert accumulator.key?("tool_calls"),
-      "accumulator must have 'tool_calls' key after first tool call delta"
-    tc = accumulator["tool_calls"][0]
-    assert_equal "call_xyz", tc["id"]
-    assert_equal "lookup",   tc.dig("function", "name")
-  end
-
-  test "handle_chunk concatenates argument fragments across multiple chunks" do
-    provider    = ActiveAI::Provider::OpenAI.new
-    accumulator = {}
-
-    chunks = [
-      { "choices" => [{ "delta" => { "tool_calls" => [{ "index" => 0, "id" => "call_f",
-          "type" => "function", "function" => { "name" => "calc", "arguments" => "" } }] },
-          "finish_reason" => nil }], "usage" => nil },
-      { "choices" => [{ "delta" => { "tool_calls" => [{ "index" => 0,
-          "function" => { "arguments" => '{"a":' } }] }, "finish_reason" => nil }], "usage" => nil },
-      { "choices" => [{ "delta" => { "tool_calls" => [{ "index" => 0,
-          "function" => { "arguments" => "1}" } }] }, "finish_reason" => nil }], "usage" => nil }
+  test "a streamed tool call gives its id and name from the first event, and joins the argument fragments" do
+    call = FakeOpenAIAgent.function_call(name: "lookup", arguments: '{"query":"ruby"}', call_id: "call_xyz")
+    events = [
+      { "type" => "response.output_item.added", "output_index" => 0, "item" => call.merge("arguments" => "") },
+      { "type" => "response.function_call_arguments.delta", "output_index" => 0, "delta" => '{"query":' },
+      { "type" => "response.function_call_arguments.delta", "output_index" => 0, "delta" => '"ruby"}' },
+      { "type" => "response.output_item.done", "output_index" => 0, "item" => call },
+      FakeOpenAIAgent.completed(output: [ call ])
     ]
-    chunks.each { |c| provider.send(:handle_chunk, c, accumulator) { } }
+    provider = provider_replaying(events)
+    provider.stream(canonical) { }
 
-    args = accumulator.dig("tool_calls", 0, "function", "arguments")
-    assert_equal '{"a":1}', args,
-      "argument fragments must be concatenated — treat each chunk like a TCP packet"
+    assert_equal [ { id: "call_xyz", name: "lookup", input: { "query" => "ruby" } } ], provider.last_tool_calls
   end
 
-  test "handle_chunk does not corrupt accumulator when chunk has no tool_calls" do
-    provider    = ActiveAI::Provider::OpenAI.new
-    accumulator = {}
-    text_chunk  = { "choices" => [{ "delta" => { "content" => "hello" }, "finish_reason" => nil }], "usage" => nil }
-    provider.send(:handle_chunk, text_chunk, accumulator) { }
+  test "events that are not about a tool call leave the tool calls alone" do
+    provider = provider_replaying(FakeOpenAIAgent.text_chunks("hi") + [ { "type" => "response.created" }, { "type" => "response.in_progress" } ] + FakeOpenAIAgent.stop_chunks)
+    provider.stream(canonical) { }
+    assert_equal [], provider.last_tool_calls
+  end
 
-    refute accumulator.key?("tool_calls"),
-      "a plain text chunk must not create a tool_calls key in the accumulator"
+  test "two tool calls in one response are both returned, in order" do
+    first  = FakeOpenAIAgent.function_call(name: "lookup", arguments: '{"query":"a"}', call_id: "call_1", id: "fc_1")
+    second = FakeOpenAIAgent.function_call(name: "lookup", arguments: '{"query":"b"}', call_id: "call_2", id: "fc_2")
+    events = [
+      { "type" => "response.output_item.done", "output_index" => 0, "item" => first },
+      { "type" => "response.output_item.done", "output_index" => 1, "item" => second },
+      FakeOpenAIAgent.completed(output: [ first, second ])
+    ]
+    provider = provider_replaying(events)
+    provider.stream(canonical) { }
+
+    assert_equal %w[call_1 call_2], provider.last_tool_calls.map { |call| call[:id] }
+    assert_equal [ { "query" => "a" }, { "query" => "b" } ], provider.last_tool_calls.map { |call| call[:input] }
   end
 
   # ── 3. last_tool_calls populated and correctly shaped ────────────────────────
-  # VERDICT: FIX — last_tool_calls was always [] for OpenAI.
 
   test "last_tool_calls is populated after streaming a tool call" do
-    provider = ActiveAI::Provider::OpenAI.new
-    # Capture chunks outside the block — define_singleton_method changes self,
-    # making test helper methods inaccessible inside the block.
-    chunks = openai_tool_call_chunks(id: "call_1", name: "lookup", arguments: '{"query":"ruby"}')
-    stub_openai_chat(provider) do |parameters:|
-      chunks.each { |chunk| parameters[:stream].call(chunk, nil) }
-    end
-
+    provider = provider_replaying(tool_events(name: "lookup", arguments: '{"query":"ruby"}', call_id: "call_1"))
     provider.stream(canonical) { }
 
-    assert_equal 1, provider.last_tool_calls.size,
-      "last_tool_calls must contain one entry after a single tool call response"
+    assert_equal 1, provider.last_tool_calls.size
     tc = provider.last_tool_calls.first
     assert_equal "call_1", tc[:id]
     assert_equal "lookup", tc[:name]
-    assert_kind_of Hash, tc[:input],
-      "input must be a Hash — arguments JSON string must be parsed before storing"
+    assert_kind_of Hash, tc[:input], "arguments are parsed from their JSON string before the tool is called"
+    assert_equal "ruby", tc[:input]["query"]
   end
 
-  test "last_tool_calls arguments are parsed from JSON string to Hash" do
-    provider = ActiveAI::Provider::OpenAI.new
-    chunks = openai_tool_call_chunks(id: "call_j", name: "search", arguments: '{"query":"rails"}')
-    stub_openai_chat(provider) do |parameters:|
-      chunks.each { |chunk| parameters[:stream].call(chunk, nil) }
-    end
-
+  test "arguments that are not valid JSON become an empty input, not a crash" do
+    provider = provider_replaying(tool_events(name: "lookup", arguments: "{not json", call_id: "call_1"))
     provider.stream(canonical) { }
-
-    input = provider.last_tool_calls.first[:input]
-    assert_kind_of Hash, input,
-      "tool input must be a parsed Hash — a raw JSON string crashes tool.call(**args)"
-    assert_equal "rails", input["query"],
-      "parsed input must contain the correct values from the JSON arguments"
+    assert_equal({}, provider.last_tool_calls.first[:input])
   end
 
   test "last_tool_calls is empty after a text-only stream" do
-    provider = ActiveAI::Provider::OpenAI.new
-    text_chunks = openai_text_chunks("hello")
-    stub_openai_chat(provider) do |parameters:|
-      text_chunks.each { |c| parameters[:stream].call(c, nil) }
-    end
-
+    provider = provider_replaying(FakeOpenAIAgent.text_chunks("just text") + FakeOpenAIAgent.stop_chunks)
     provider.stream(canonical) { }
-
-    assert_empty provider.last_tool_calls,
-      "last_tool_calls must be [] after a stream that produces only text — no tool call"
+    assert_equal [], provider.last_tool_calls
   end
 
   test "last_tool_calls is reset to [] at the start of each new stream call" do
+    provider = provider_replaying(
+      tool_events(name: "lookup", arguments: "{}", call_id: "call_1"),
+      FakeOpenAIAgent.text_chunks("done") + FakeOpenAIAgent.stop_chunks
+    )
+    provider.stream(canonical) { }
+    assert_equal 1, provider.last_tool_calls.size
+    provider.stream(canonical) { }
+    assert_equal [], provider.last_tool_calls
+  end
+
+  # ── 4. format_assistant_turn ─────────────────────────────────────────────────
+
+  test "format_assistant_turn carries the turn's items as they came, so reasoning and what was said go back too" do
     provider = ActiveAI::Provider::OpenAI.new
-
-    # First call: produces a tool call
-    first_chunks = openai_tool_call_chunks(id: "call_r1", name: "lookup", arguments: "{}")
-    stub_openai_chat(provider) do |parameters:|
-      first_chunks.each { |chunk| parameters[:stream].call(chunk, nil) }
-    end
-    provider.stream(canonical) { }
-    assert_equal 1, provider.last_tool_calls.size, "first call must populate last_tool_calls"
-
-    # Second call: text only — last_tool_calls must be cleared
-    second_chunks = openai_text_chunks("done")
-    stub_openai_chat(provider) do |parameters:|
-      second_chunks.each { |c| parameters[:stream].call(c, nil) }
-    end
-    provider.stream(canonical) { }
-    assert_empty provider.last_tool_calls,
-      "last_tool_calls must be reset to [] at the start of each stream call — no stale state"
+    items = [ { "type" => "reasoning", "id" => "rs_1", "encrypted_content" => "abc" },
+              { "type" => "message", "role" => "assistant", "content" => [ { "type" => "output_text", "text" => "Checking." } ] },
+              FakeOpenAIAgent.function_call(call_id: "call_1") ]
+    turn = provider.format_assistant_turn(items, [])
+    assert_equal({ openai_items: items }, turn)
   end
 
-  # ── 4. format_assistant_turn — OpenAI format ─────────────────────────────────
-  # VERDICT: FIX — the base.rb loop hardcoded Anthropic format for the assistant turn.
-  # OpenAI requires: { role: "assistant", content: nil, tool_calls: [...] }
-  # Anthropic uses:  { role: "assistant", content: [{ type: "tool_use", ... }] }
+  test "the next request unfolds a carried turn into items, in order, after the history" do
+    provider = ActiveAI::Provider::OpenAI.new
+    items = [ FakeOpenAIAgent.function_call(call_id: "call_1") ]
+    messages = [ { role: "user", content: "go" }, provider.format_assistant_turn(items, []), *provider.format_tool_result_messages([ { tool_use_id: "call_1", content: "ok" } ]) ]
+    input = provider.send(:build_params, canonical(messages: messages))[:input]
 
-  test "format_assistant_turn on OpenAI returns content: nil and tool_calls array" do
-    provider   = ActiveAI::Provider::OpenAI.new
-    tool_calls = [{ id: "call_fmt", name: "lookup", input: { "q" => "test" } }]
-    msg        = provider.format_assistant_turn([], tool_calls)
-
-    assert_equal "assistant", msg[:role]
-    assert_nil msg[:content],
-      "OpenAI assistant turn must have content: nil when tool calls are present — " \
-      "OpenAI rejects content: [...] on tool call turns"
-    assert_kind_of Array, msg[:tool_calls],
-      "OpenAI assistant turn must include :tool_calls array"
-    assert_equal "call_fmt", msg[:tool_calls].first["id"]
-    assert_equal "lookup",   msg[:tool_calls].first.dig("function", "name")
+    assert_equal [ { role: "user", content: "go" }, items.first, { type: "function_call_output", call_id: "call_1", output: "ok" } ], input
   end
 
-  test "format_assistant_turn re-encodes input back to JSON string for OpenAI" do
-    provider   = ActiveAI::Provider::OpenAI.new
-    tool_calls = [{ id: "call_enc", name: "search", input: { "q" => "test" } }]
-    msg        = provider.format_assistant_turn([], tool_calls)
-    args       = msg[:tool_calls].first.dig("function", "arguments")
+  # ── 5. format_tool_result_messages ───────────────────────────────────────────
 
-    assert_kind_of String, args,
-      "OpenAI tool_calls function.arguments must be a JSON-encoded string, not a Hash"
-    assert_equal({ "q" => "test" }, JSON.parse(args))
-  end
+  test "format_tool_result_messages returns one function_call_output item per result" do
+    provider = ActiveAI::Provider::OpenAI.new
+    results  = [ { type: "tool_result", tool_use_id: "call_a", content: "result A" },
+                 { type: "tool_result", tool_use_id: "call_b", content: "result B" } ]
+    msgs = provider.format_tool_result_messages(results)
 
-  # ── 5. format_tool_result_messages — OpenAI format ───────────────────────────
-  # VERDICT: FIX — the base.rb loop used Anthropic's role:user wrapper.
-  # OpenAI format: individual { role: "tool", tool_call_id: ..., content: ... }
-  # Anthropic format: one { role: "user", content: [{ type: "tool_result", ... }] }
-  # Sending Anthropic format to OpenAI → 400 Bad Request.
-
-  test "format_tool_result_messages on OpenAI returns individual role:tool messages" do
-    provider     = ActiveAI::Provider::OpenAI.new
-    tool_results = [
-      { type: "tool_result", tool_use_id: "call_a", content: "result A" },
-      { type: "tool_result", tool_use_id: "call_b", content: "result B" }
-    ]
-    msgs = provider.format_tool_result_messages(tool_results)
-
-    assert_equal 2, msgs.size,
-      "OpenAI must receive one role:tool message per tool result — not a batch wrapper"
-    assert_equal "tool",     msgs[0][:role]
-    assert_equal "call_a",   msgs[0][:tool_call_id]
-    assert_equal "result A", msgs[0][:content]
-    assert_equal "tool",     msgs[1][:role]
-    assert_equal "call_b",   msgs[1][:tool_call_id]
-    assert_equal "result B", msgs[1][:content]
-  end
-
-  test "format_tool_result_messages does not produce a role:user wrapper" do
-    provider     = ActiveAI::Provider::OpenAI.new
-    tool_results = [{ type: "tool_result", tool_use_id: "call_z", content: "z" }]
-    msgs = provider.format_tool_result_messages(tool_results)
-
-    user_wrapper = msgs.find { |m| m[:role] == "user" }
-    assert_nil user_wrapper,
-      "OpenAI format must NOT wrap results in a role:user message — that is Anthropic format"
+    assert_equal 2, msgs.size
+    assert_equal [ { type: "function_call_output", call_id: "call_a", output: "result A" },
+                   { type: "function_call_output", call_id: "call_b", output: "result B" } ], msgs
+    assert msgs.none? { |m| m.key?(:role) }, "items, not messages: no role:user wrapper and no role:tool"
   end
 
   # ── 6. Anthropic format stays unchanged (regression) ─────────────────────────
@@ -391,7 +265,7 @@ class OpenAIToolLoopTest < ActiveSupport::TestCase
       "tool result must be the return value of the registered tool"
   end
 
-  test "messages sent to OpenAI on second turn use role:tool format" do
+  test "messages sent to OpenAI on the second turn carry the model's own items and a function_call_output" do
     spy_tool = Class.new(ApplicationTool) do
       tool_name "openai_msg_spy_test"
       description "Spy"
@@ -406,6 +280,7 @@ class OpenAIToolLoopTest < ActiveSupport::TestCase
 
     captured_second_messages = nil
     call_count = 0
+    model_items = [ { "type" => "function_call", "id" => "fc_1", "call_id" => "call_spy1", "name" => "openai_msg_spy_test", "arguments" => "{}" } ]
 
     agent.define_singleton_method(:provider_instance) do
       call_count += 1
@@ -413,7 +288,7 @@ class OpenAIToolLoopTest < ActiveSupport::TestCase
       if call_count == 1
         prov.define_singleton_method(:stream) do |_params, &_block|
           @last_tool_calls        = [{ id: "call_spy1", name: "openai_msg_spy_test", input: {} }]
-          @last_assistant_content = @last_tool_calls.dup
+          @last_assistant_content = model_items
         end
       else
         prov.define_singleton_method(:stream) do |params, &block|
@@ -428,25 +303,19 @@ class OpenAIToolLoopTest < ActiveSupport::TestCase
 
     agent.complete
 
-    assert_not_nil captured_second_messages,
-      "provider must be called a second time after tool execution"
+    assert_not_nil captured_second_messages, "provider must be called a second time after tool execution"
 
-    # Tool result must be role:tool, NOT role:user with content array
-    tool_msg = captured_second_messages.find { |m| m[:role] == "tool" }
-    assert_not_nil tool_msg,
-      "second-turn messages must include a { role: 'tool' } message — OpenAI requires this"
-    assert_equal "call_spy1", tool_msg[:tool_call_id]
-    assert_equal "spied",     tool_msg[:content]
+    turn = captured_second_messages.find { |m| m.key?(:openai_items) }
+    assert_not_nil turn, "the model's own turn goes back as its items (reasoning, text, the call), not rebuilt"
+    assert_equal model_items, turn[:openai_items]
 
-    # Must NOT have a Anthropic-style role:user wrapper around tool results
-    anthropic_wrapper = captured_second_messages.find { |m| m[:role] == "user" && m[:content].is_a?(Array) }
-    assert_nil anthropic_wrapper,
-      "OpenAI second turn must NOT have an Anthropic-style { role:'user', content:[...] } wrapper"
+    output = captured_second_messages.find { |m| m[:type] == "function_call_output" }
+    assert_not_nil output, "the tool's result goes back as a function_call_output item"
+    assert_equal "call_spy1", output[:call_id]
+    assert_equal "spied",     output[:output]
 
-    # Assistant turn must use OpenAI format with tool_calls key
-    assistant_msg = captured_second_messages.find { |m| m[:role] == "assistant" && m.key?(:tool_calls) }
-    assert_not_nil assistant_msg,
-      "second-turn messages must include an OpenAI-format assistant message with :tool_calls key"
+    assert_nil captured_second_messages.find { |m| m[:role] == "tool" || (m[:role] == "user" && m[:content].is_a?(Array)) },
+      "neither the chat-completions role:tool message nor Anthropic's role:user wrapper"
   end
 
   # ── 8. Two consecutive tool calls then final text ────────────────────────────

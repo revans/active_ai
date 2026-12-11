@@ -41,23 +41,38 @@ Each skill also gets its own cache block, so individual skills can be cached ind
 
 ```ruby
 provider :openai
-model "gpt-4.1"
+model "gpt-5.5"
 ```
 
 Requires `gem "ruby-openai"` in your Gemfile.
 
 API key resolution: `api_key_resolver` → `Rails.application.credentials.active_ai.openai_api_key` → `ENV["OPENAI_API_KEY"]`
 
-**Available models:** `gpt-4.1`, `gpt-4.1-mini`, `gpt-4.1-nano`, `gpt-4o`, `gpt-4o-mini`, `o4-mini`, `o3-mini`, `o3` (plus live models from the API).
+**Wire:** OpenAI is spoken over `/v1/responses` only. OpenAI's newest models (the GPT-6 Astra line and the 5.6 Sol, Luna and Terra models) refuse function tools on `/v1/chat/completions`, so there is no chat fallback and no routing by model name. A model that cannot be used on `/v1/responses` (audio, image, live, realtime, transcribe, moderation, embedding, search and similar) is left out of `OpenAI.models`.
 
-**Output limit:** the agent's `max_tokens` is sent as `max_completion_tokens`, which current OpenAI models require
-(they reject `max_tokens`) and which also counts any reasoning tokens. xAI still takes `max_tokens` and overrides
-`OUTPUT_LIMIT_PARAMETER` to keep it; a provider inheriting from `Provider::OpenAI` can do the same. `:unlimited`
-sends no limit parameter at all. See [`max_tokens`](agents.md#max_tokens).
+**Available models:** `gpt-5.5`, `gpt-5.4`, `gpt-5.4-mini`, `gpt-5.4-nano` (plus live models from the API). Older chat-only ids work only if they also work on `/v1/responses`.
 
-**Caching:** OpenAI does not support per-block caching. The system prompt, skills, and source files are combined into a single system message. OpenAI's own automatic prompt caching applies to repeated prefixes, but this is transparent to the application.
+**Output limit:** the agent's `max_tokens` is sent as `max_output_tokens`, which also counts reasoning tokens. `:unlimited` sends no limit parameter at all. See [`max_tokens`](agents.md#max_tokens).
 
-**Usage fields returned:** `input_tokens`, `output_tokens`, `cache_read_tokens` (from `prompt_tokens_details`), `stop_reason`.
+**Reasoning effort:** a model that reasons (names starting `o1`..`o9`, `gpt-5`, `gpt-6`) is sent `reasoning: { effort: "low" }` unless the caller chooses. Set it from outside the gem, per agent or per call:
+
+```ruby
+provider_options openai: { reasoning_effort: "high" }   # or reasoning: { effort: "high" }
+provider_options openai: { reasoning_effort: nil }      # send no effort at all
+ActiveAI::Provider::OpenAI.default_reasoning_effort = "medium"   # the app-wide default; nil turns it off
+```
+
+Not every model takes every value (GPT-6 Astra takes `low` to `max`, not `none`). A model name that does not look like a reasoning model gets no effort unless you pass one.
+
+**Storage:** every request sends `store: false`, so OpenAI keeps nothing. Pass `provider_options openai: { store: true }` to change that. Reasoning items a model returns with a tool call are sent back with the tool result inside the same answer (with `store: false` they arrive encrypted), and are not carried into later answers.
+
+**Caching:** the system prompt, skills and source files go in `instructions`. OpenAI's own automatic prompt caching applies to repeated prefixes.
+
+**Tools:** sent flat (`{ type: "function", name:, description:, parameters:, strict: false }`). `strict` is off so tools with optional parameters keep working.
+
+**Errors:** when OpenAI rejects a streamed request, the SDK hands over only the first piece of the error body. The provider then repeats the request once, non-streamed and capped at 16 output tokens, to get OpenAI's own full explanation into `ProviderError#provider_message`.
+
+**Usage fields returned:** `input_tokens`, `output_tokens`, `cache_creation_tokens`, `cache_read_tokens`, `reasoning_tokens`, `stop_reason`, `provider_request_id`.
 
 ---
 
@@ -68,7 +83,7 @@ provider :xai
 model "grok-3"
 ```
 
-Requires `gem "ruby-openai"` in your Gemfile. xAI inherits from the OpenAI provider and overrides only the API base URL and model list.
+Requires `gem "ruby-openai"` in your Gemfile. xAI stays on `/v1/chat/completions`: it inherits from `Provider::ChatCompletions` (the chat wire OpenAI used to share) and overrides only the API base URL and model list.
 
 API key resolution: `api_key_resolver` → `Rails.application.credentials.active_ai.xai_api_key` → `ENV["XAI_API_KEY"]`
 
@@ -83,7 +98,7 @@ API key resolution: `api_key_resolver` → `Rails.application.credentials.active
 ```ruby
 self.provider_model_defaults = {
   anthropic: "claude-sonnet-4-6",
-  openai:    "gpt-4.1",
+  openai:    "gpt-5.5",
   xai:       "grok-3"
 }
 ```
@@ -98,7 +113,7 @@ Each provider caches its live model list for 24 hours (using `ActiveSupport::Cac
 
 ```ruby
 ActiveAI::Provider::Anthropic.models   # => ["claude-sonnet-4-6", "claude-haiku-4-5-20251001", ...]
-ActiveAI::Provider::OpenAI.models      # => ["gpt-4.1", "gpt-4.1-mini", ...]
+ActiveAI::Provider::OpenAI.models      # => ["gpt-5.5", "gpt-5.4", ...]
 ```
 
 ---
@@ -196,10 +211,10 @@ and maps them onto one vocabulary, `ActiveAI::Response::FINISH_REASONS`:
 
 | Unified | OpenAI | Anthropic |
 |---|---|---|
-| `:complete` | `stop` | `end_turn`, `stop_sequence` |
-| `:truncated` | `length` | `max_tokens`, `model_context_window_exceeded` |
-| `:tool_use` | `tool_calls`, `function_call` | `tool_use` |
-| `:refused` | `content_filter`, or a `refusal` in the message | `refusal` |
+| `:complete` | `completed` (xAI: `stop`) | `end_turn`, `stop_sequence` |
+| `:truncated` | `max_output_tokens` (xAI: `length`) | `max_tokens`, `model_context_window_exceeded` |
+| `:tool_use` | a completed response that called a tool (xAI: `tool_calls`) | `tool_use` |
+| `:refused` | `content_filter`, or a `refusal` in the output | `refusal` |
 | `:other` | anything unrecognised | `pause_turn`, anything unrecognised |
 
 A provider's `last_finish_reason`, `last_raw_finish_reason`, `last_model` (the model that actually served the

@@ -1,4 +1,6 @@
 require "digest"
+require "net/http"
+require "json"
 
 module ActiveAI
   module Provider
@@ -38,6 +40,25 @@ module ActiveAI
       # Subclasses override to hit the provider's /models endpoint.
       # Returns an array of model ID strings, or nil on failure.
       def self.fetch_models(api_key:)
+        nil
+      end
+
+      # Lists model ids from an OpenAI-style /models endpoint (OpenAI, xAI). nil on any failure.
+      def self.fetch_openai_compatible_models(uri:, api_key:)
+        http = Net::HTTP.new(uri.host, uri.port)
+        http.use_ssl      = true
+        http.open_timeout = 5
+        http.read_timeout = 10
+
+        request = Net::HTTP::Get.new(uri)
+        request["Authorization"] = "Bearer #{api_key}"
+
+        response = http.request(request)
+        return nil unless response.is_a?(Net::HTTPSuccess)
+
+        model_ids(JSON.parse(response.body).fetch("data"))
+      rescue StandardError
+        # Never log provider bodies or exception messages containing credentials.
         nil
       end
 

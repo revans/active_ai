@@ -44,7 +44,7 @@ class ActiveAIRawCaptureTest < ActiveSupport::TestCase
   test "OpenAI: a stream keeps every chunk in order, with fields the gem does not read" do
     chunks = FakeOpenAIAgent.text_chunks("Hi") + FakeOpenAIAgent.stop_chunks
     chunks.first["system_fingerprint"] = "fp_new"
-    chunks.first["choices"].first["delta"]["a_new_delta_field"] = { "x" => 1 }
+    chunks.first["a_new_delta_field"] = { "x" => 1 }
     agent, = FakeOpenAIAgent.build([ [ chunks, nil ] ])
 
     response = ActiveAI.capturing_raw { agent.generate }
@@ -52,7 +52,7 @@ class ActiveAIRawCaptureTest < ActiveSupport::TestCase
     assert_equal 1, response.raw.size, "one turn, one entry"
     assert_equal chunks, response.raw.first
     assert_equal "fp_new", response.raw.first.first["system_fingerprint"]
-    assert_equal({ "x" => 1 }, response.raw.first.first.dig("choices", 0, "delta", "a_new_delta_field"))
+    assert_equal({ "x" => 1 }, response.raw.first.first["a_new_delta_field"])
   end
 
   test "a tool loop keeps one entry per turn, and each holds only that turn's reply, never the history" do
@@ -89,11 +89,9 @@ class ActiveAIRawCaptureTest < ActiveSupport::TestCase
   end
 
   test "OpenAI: the blocking call keeps the response hash" do
-    reply = { "id" => "c1", "model" => "m", "choices" => [ { "message" => { "content" => "ok" }, "finish_reason" => "stop" } ], "usage" => { "prompt_tokens" => 1, "completion_tokens" => 1 }, "a_new_field" => 1 }
-    client = Object.new
-    client.define_singleton_method(:chat) { |parameters:| reply }
+    reply = FakeOpenAIAgent.reply("ok", model: "m", id: "r1", usage: { "input_tokens" => 1, "output_tokens" => 1 }).merge("a_new_field" => { "x" => 1 })
     provider = ActiveAI::Provider::OpenAI.new
-    provider.instance_variable_set(:@client, client)
+    provider.instance_variable_set(:@client, FakeOpenAIAgent.blocking_client(reply))
 
     ActiveAI.capturing_raw { provider.call({ model: "m", max_tokens: 10, system: "s", skills: [], source_files: [], cacheable: {}, messages: [ { role: "user", content: "hi" } ] }) }
 
@@ -112,8 +110,9 @@ class ActiveAIRawCaptureTest < ActiveSupport::TestCase
   end
 
   test "xAI: a stream keeps every chunk, and nothing when capture is off" do
-    chunks = FakeOpenAIAgent.text_chunks("Hi") + FakeOpenAIAgent.stop_chunks
-    chunks.first["a_new_xai_field"] = 1
+    chunks = [ { "id" => "c", "choices" => [ { "delta" => { "content" => "Hi" }, "finish_reason" => nil } ], "usage" => nil, "a_new_xai_field" => 1 },
+               { "id" => "c", "choices" => [ { "delta" => {}, "finish_reason" => "stop" } ], "usage" => nil },
+               { "id" => "c", "choices" => [], "usage" => { "prompt_tokens" => 20, "completion_tokens" => 6 } } ]
     client = Object.new
     client.define_singleton_method(:chat) { |parameters:| chunks.each { |chunk| parameters[:stream].call(chunk, nil) } }
     provider = ActiveAI::Provider::XAI.new

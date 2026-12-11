@@ -1,4 +1,5 @@
 require "test_helper"
+require "support/fake_openai_agent"
 
 # stream(tool_progress: true): while the model is still writing a tool call, the block hears { tool_started: } and { tool_progress: }. Off by
 # default, so a block written before these events existed sees only Strings and { tool_call: } hashes.
@@ -59,27 +60,27 @@ class ActiveAIToolProgressTest < ActiveSupport::TestCase
     assert_equal [ "Saving " ], heard
   end
 
-  def chat_with(chunks)
+  def responses_with(events)
     provider = ActiveAI::Provider::OpenAI.new
-    client = Object.new
-    client.define_singleton_method(:chat) { |parameters:| chunks.each { |chunk| parameters[:stream].call(chunk, nil) } }
-    provider.instance_variable_set(:@client, client)
+    provider.instance_variable_set(:@client, FakeOpenAIAgent.client([ [ events, nil ] ]))
     provider
   end
 
-  def openai_chunks
+  def openai_events
+    call = FakeOpenAIAgent.function_call(name: "update_discovery_brief", arguments: "{\"text\":\"x\"}")
     [
-      { "choices" => [ { "delta" => { "tool_calls" => [ { "index" => 0, "id" => "call_1", "type" => "function", "function" => { "name" => "update_discovery_brief", "arguments" => "" } } ] }, "finish_reason" => nil } ] },
-      { "choices" => [ { "delta" => { "tool_calls" => [ { "index" => 0, "function" => { "arguments" => "{\"text\":" } } ] }, "finish_reason" => nil } ] },
-      { "choices" => [ { "delta" => { "tool_calls" => [ { "index" => 0, "function" => { "arguments" => "\"x\"}" } } ] }, "finish_reason" => nil } ] },
-      { "choices" => [ { "delta" => {}, "finish_reason" => "tool_calls" } ] }
+      { "type" => "response.output_item.added", "output_index" => 0, "item" => call.merge("arguments" => "", "status" => "in_progress") },
+      { "type" => "response.function_call_arguments.delta", "output_index" => 0, "item_id" => "fc_1", "delta" => "{\"text\":" },
+      { "type" => "response.function_call_arguments.delta", "output_index" => 0, "item_id" => "fc_1", "delta" => "\"x\"}" },
+      { "type" => "response.output_item.done", "output_index" => 0, "item" => call },
+      FakeOpenAIAgent.completed(output: [ call ])
     ]
   end
 
   test "OpenAI: with tool_progress the block hears the call begin and its arguments arrive" do
     heard = []
-    provider = chat_with(openai_chunks)
-    provider.stream(canonical(model: "gpt-4.1", tool_progress: true)) { |event| heard << event }
+    provider = responses_with(openai_events)
+    provider.stream(canonical(model: "gpt-5.5", tool_progress: true)) { |event| heard << event }
     assert_equal({ tool_started: { id: "call_1", name: "update_discovery_brief" } }, heard.first)
     assert_equal [ 8, 12 ], heard.drop(1).map { |event| event[:tool_progress][:characters] }
     assert_equal [ { id: "call_1", name: "update_discovery_brief", input: { "text" => "x" } } ], provider.last_tool_calls
@@ -87,7 +88,7 @@ class ActiveAIToolProgressTest < ActiveSupport::TestCase
 
   test "OpenAI: without tool_progress the block hears nothing for a tool call" do
     heard = []
-    chat_with(openai_chunks).stream(canonical(model: "gpt-4.1")) { |event| heard << event }
+    responses_with(openai_events).stream(canonical(model: "gpt-5.5")) { |event| heard << event }
     assert_empty heard
   end
 

@@ -1,4 +1,5 @@
 require "test_helper"
+require "support/fake_openai_agent"
 
 # Structured output (response_schema / complete_structured), the provider_options escape hatch,
 # and per-call skills in every shape. Providers are faked at the SDK client; nothing touches the network.
@@ -120,60 +121,51 @@ class StructuredOutputTest < ActiveSupport::TestCase
   # ── OpenAI wire format ───────────────────────────────────────────────────────
 
   def openai_sent(canonical_params)
-    sent = nil
+    seen = []
     provider = ActiveAI::Provider::OpenAI.new
-    client = Object.new
-    client.define_singleton_method(:chat) do |parameters:|
-      sent = parameters
-      { "choices" => [ { "message" => { "content" => '{"answer":"ok"}' } } ], "usage" => {} }
-    end
-    provider.instance_variable_set(:@client, client)
+    provider.instance_variable_set(:@client, FakeOpenAIAgent.blocking_client(FakeOpenAIAgent.reply('{"answer":"ok"}'), seen: seen))
     provider.call(canonical_params)
-    sent
+    seen.last
   end
 
   test "OpenAI asks for json_schema, strict by default" do
     sent = openai_sent(canonical(response_schema: { name: "reply", schema: SCHEMA.deep_stringify_keys, strict: true }))
-    assert_equal "json_schema", sent[:response_format][:type]
-    assert_equal "reply", sent[:response_format][:json_schema][:name]
-    assert_equal true, sent[:response_format][:json_schema][:strict]
-    assert_equal SCHEMA.deep_stringify_keys, sent[:response_format][:json_schema][:schema]
+    assert_equal "json_schema", sent[:text][:format][:type]
+    assert_equal "reply", sent[:text][:format][:name]
+    assert_equal true, sent[:text][:format][:strict]
+    assert_equal SCHEMA.deep_stringify_keys, sent[:text][:format][:schema]
   end
 
   test "OpenAI strict can be turned off and a description is passed along" do
     sent = openai_sent(canonical(response_schema: { name: "reply", schema: {}, strict: false, description: "A reply." }))
-    assert_equal false, sent[:response_format][:json_schema][:strict]
-    assert_equal "A reply.", sent[:response_format][:json_schema][:description]
+    assert_equal false, sent[:text][:format][:strict]
+    assert_equal "A reply.", sent[:text][:format][:description]
   end
 
-  test "OpenAI sends no response_format without a schema" do
-    assert_not openai_sent(canonical).key?(:response_format)
+  test "OpenAI sends no text format without a schema" do
+    assert_not openai_sent(canonical).key?(:text)
   end
 
   test "OpenAI provider_options are added, and nil removes a default" do
-    sent = openai_sent(canonical(options: { reasoning_effort: "low", max_completion_tokens: nil }))
-    assert_equal "low", sent[:reasoning_effort]
-    assert_not sent.key?(:max_completion_tokens)
+    sent = openai_sent(canonical(options: { service_tier: "flex", max_output_tokens: nil }))
+    assert_equal "flex", sent[:service_tier]
+    assert_not sent.key?(:max_output_tokens)
   end
 
   test "an OpenAI refusal is reported as the model's outcome, not raised (blocking)" do
     provider = ActiveAI::Provider::OpenAI.new
-    client = Object.new
-    client.define_singleton_method(:chat) { |parameters:| { "model" => "m", "choices" => [ { "finish_reason" => "stop", "message" => { "content" => nil, "refusal" => "I can't help with that." } } ], "usage" => {} } }
-    provider.instance_variable_set(:@client, client)
+    refusal = { "type" => "message", "role" => "assistant", "content" => [ { "type" => "refusal", "refusal" => "I can't help with that." } ] }
+    provider.instance_variable_set(:@client, FakeOpenAIAgent.blocking_client(FakeOpenAIAgent.reply(output: [ refusal ], model: "m")))
     assert_nothing_raised { provider.call(canonical) }
     assert_equal "I can't help with that.", provider.last_refusal
     assert_equal :refused, provider.last_finish_reason
-    assert_equal "stop", provider.last_raw_finish_reason, "the provider's own word is kept alongside"
+    assert_equal "completed", provider.last_raw_finish_reason, "the provider's own word is kept alongside"
   end
 
   test "an OpenAI refusal is reported as the model's outcome, not raised (streaming)" do
     provider = ActiveAI::Provider::OpenAI.new
-    client = Object.new
-    client.define_singleton_method(:chat) do |parameters:|
-      [ "I can't ", "help with that." ].each { |piece| parameters[:stream].call({ "choices" => [ { "delta" => { "refusal" => piece } } ] }, nil) }
-    end
-    provider.instance_variable_set(:@client, client)
+    events = [ "I can't ", "help with that." ].map { |piece| { "type" => "response.refusal.delta", "delta" => piece } } + FakeOpenAIAgent.stop_chunks
+    provider.instance_variable_set(:@client, FakeOpenAIAgent.client([ [ events, nil ] ]))
     assert_nothing_raised { provider.stream(canonical) { } }
     assert_equal "I can't help with that.", provider.last_refusal
     assert_equal :refused, provider.last_finish_reason
@@ -181,9 +173,7 @@ class StructuredOutputTest < ActiveSupport::TestCase
 
   test "streamed text with no refusal is untouched" do
     provider = ActiveAI::Provider::OpenAI.new
-    client = Object.new
-    client.define_singleton_method(:chat) { |parameters:| parameters[:stream].call({ "choices" => [ { "delta" => { "content" => "ok" } } ] }, nil) }
-    provider.instance_variable_set(:@client, client)
+    provider.instance_variable_set(:@client, FakeOpenAIAgent.client([ [ FakeOpenAIAgent.text_chunks("ok") + FakeOpenAIAgent.stop_chunks, nil ] ]))
     chunks = []
     provider.stream(canonical) { |chunk| chunks << chunk }
     assert_equal [ "ok" ], chunks
@@ -257,7 +247,7 @@ class StructuredOutputTest < ActiveSupport::TestCase
   end
 
   test "complete_structured says so when the answer was cut off, whichever provider answered" do
-    { "length" => :openai, "max_tokens" => :anthropic }.each do |raw, provider_name|
+    { "max_output_tokens" => :openai, "max_tokens" => :anthropic }.each do |raw, provider_name|
       agent = agent_class(provider: provider_name) { response_schema SCHEMA }.new(system: "s", message: "hi")
       provider = provider_name == :openai ? ActiveAI::Provider::OpenAI.new : ActiveAI::Provider::Anthropic.new
       provider.define_singleton_method(:stream) do |_params, &block|

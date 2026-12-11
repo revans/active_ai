@@ -1,4 +1,5 @@
 require "test_helper"
+require "support/fake_openai_agent"
 
 class TurnLogLookup < ApplicationTool
   tool_name "lookup"
@@ -12,34 +13,24 @@ class ActiveAITurnLogTest < ActiveSupport::TestCase
   NARRATION = "Let me check the notes for you. ".freeze
   ANSWER = "We ship on Friday.".freeze
 
-  # ── OpenAI: fake the chat client, replay streaming chunks ──────────────────
-  def openai_text(text) = [ { "id" => "c", "choices" => [ { "delta" => { "content" => text }, "finish_reason" => nil } ], "usage" => nil } ]
-  def openai_stop = [ { "id" => "c", "choices" => [ { "delta" => {}, "finish_reason" => "stop" } ], "usage" => nil }, { "id" => "c", "choices" => [], "usage" => { "prompt_tokens" => 20, "completion_tokens" => 6 } } ]
-  def openai_tool = [
-    { "id" => "c", "choices" => [ { "delta" => { "tool_calls" => [ { "index" => 0, "id" => "call_1", "type" => "function", "function" => { "name" => "lookup", "arguments" => "{}" } } ] }, "finish_reason" => nil } ], "usage" => nil },
-    { "id" => "c", "choices" => [ { "delta" => {}, "finish_reason" => "tool_calls" } ], "usage" => nil },
-    { "id" => "c", "choices" => [], "usage" => { "prompt_tokens" => 10, "completion_tokens" => 5 } } ]
+  # ── OpenAI: fake the responses client, replay the stream's events ──────────
+  def openai_text(text) = FakeOpenAIAgent.text_chunks(text)
+  def openai_stop = FakeOpenAIAgent.stop_chunks
+  def openai_tool(said: nil) = FakeOpenAIAgent.tool_chunks(said: said)
 
-  # `turns` is a list of chunk lists, or an error to raise (after delivering its chunks first, as a dropped connection would).
+  # `turns` is a list of [events, failure]: the failure is raised after its events are delivered, as a dropped connection would.
   def openai_agent(turns, narration: NARRATION)
     provider = ActiveAI::Provider::OpenAI.new
-    sent = []
-    calls = 0
-    fake = Object.new
-    fake.define_singleton_method(:chat) do |parameters:|
-      sent << parameters[:messages].map(&:dup)
-      chunks, failure = turns.fetch(calls)
-      calls += 1
-      chunks.each { |chunk| parameters[:stream].call(chunk, nil) }
-      raise failure if failure
-    end
-    provider.instance_variable_set(:@client, fake)
+    seen = []
+    provider.instance_variable_set(:@client, FakeOpenAIAgent.client(turns, seen: seen))
+    sent = [] # the items of each provider call, as they were sent
+    provider.define_singleton_method(:stream) { |canonical, &block| super(canonical, &block).tap { sent << seen.last[:input].map(&:dup) } }
     agent = Class.new(WritingAgent) { tools TurnLogLookup }.new(system: "s", message: "when do we ship?")
     agent.define_singleton_method(:provider_instance) { provider }
     [ agent, sent ]
   end
 
-  def narrated_turns = [ [ openai_text(NARRATION) + openai_tool, nil ], [ openai_text(ANSWER) + openai_stop, nil ] ]
+  def narrated_turns = [ [ openai_text(NARRATION) + openai_tool(said: NARRATION), nil ], [ openai_text(ANSWER) + openai_stop, nil ] ]
 
   # ── Anthropic: fake the messages stream ────────────────────────────────────
   Block = Struct.new(:type, :text, :id, :name, :input, keyword_init: true)
@@ -114,7 +105,7 @@ class ActiveAITurnLogTest < ActiveSupport::TestCase
   end
 
   test "when a later call breaks, what was already said survives, including a half-finished answer" do
-    broken = [ [ openai_text(NARRATION) + openai_tool, nil ], [ openai_text("We ship on Fri"), Faraday::ConnectionFailed.new("connection lost") ] ]
+    broken = [ [ openai_text(NARRATION) + openai_tool(said: NARRATION), nil ], [ openai_text("We ship on Fri"), Faraday::ConnectionFailed.new("connection lost") ] ]
     agent, = openai_agent(broken)
     events = events_while { assert_raises(ActiveAI::ProviderError) { agent.complete } }.map(&:last)
     assert_equal [ NARRATION, "We ship on Fri" ], events.map { |turn| turn[:text] }
@@ -126,15 +117,17 @@ class ActiveAITurnLogTest < ActiveSupport::TestCase
   test "OpenAI is shown what it said before the tool call, so it doesn't start over" do
     agent, sent = openai_agent(narrated_turns)
     agent.complete
-    assistant = sent.last.find { |message| message[:role] == "assistant" }
-    assert_equal NARRATION, assistant[:content]
-    assert_equal "lookup", assistant[:tool_calls].first.dig("function", "name")
+    said = sent.last.find { |item| item["type"] == "message" }
+    assert_equal NARRATION, said.dig("content", 0, "text")
+    assert_equal "lookup", sent.last.find { |item| item["type"] == "function_call" }["name"]
+    assert_operator sent.last.index(said), :<, sent.last.index { |item| item["type"] == "function_call" }, "what it said stays before the call"
   end
 
-  test "OpenAI with nothing said before the tool call still sends no content, as before" do
+  test "OpenAI with nothing said before the tool call replays only the call" do
     agent, sent = openai_agent(narrated_turns.tap { |turns| turns[0] = [ openai_tool, nil ] })
     agent.complete
-    assert_nil sent.last.find { |message| message[:role] == "assistant" }[:content]
+    assert_nil sent.last.find { |item| item["type"] == "message" }
+    assert_equal "lookup", sent.last.find { |item| item["type"] == "function_call" }["name"]
   end
 
   test "Anthropic is shown what it said before the tool call" do

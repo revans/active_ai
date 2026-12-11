@@ -1,8 +1,8 @@
-require_relative "openai"
+require_relative "chat_completions"
 
 module ActiveAI
   module Provider
-    class XAI < OpenAI
+    class XAI < ChatCompletions
       MODEL_DEFAULTS      = %w[grok-3 grok-3-mini].freeze
       OUTPUT_LIMIT_PARAMETER = :max_tokens
 

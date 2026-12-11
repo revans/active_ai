@@ -41,6 +41,9 @@ class RecordedErrorsTest < ActiveSupport::TestCase
     client = Object.new
     chat = ->(**) { raise sdk_error }
     client.define_singleton_method(:chat, &chat)
+    responses = Object.new
+    responses.define_singleton_method(:create, &chat)
+    client.define_singleton_method(:responses) { responses }
     messages = Object.new
     messages.define_singleton_method(:create, &chat)
     messages.define_singleton_method(:stream, &chat)

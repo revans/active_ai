@@ -1,4 +1,5 @@
 require "test_helper"
+require "support/fake_openai_agent"
 
 # ActionController::Live runs the action on a thread of its own. The run started there must still carry the Rails
 # request id, and an app saving the message in after_stream must be able to file it under the same run.
@@ -16,15 +17,9 @@ class ActiveAILiveStreamTraceTest < ActiveSupport::TestCase
   end
 
   def openai_agent
-    chunks = [
-      { "id" => "chatcmpl-9", "choices" => [ { "delta" => { "content" => "Friday." }, "finish_reason" => nil } ], "usage" => nil },
-      { "id" => "chatcmpl-9", "choices" => [ { "delta" => {}, "finish_reason" => "stop" } ], "usage" => nil },
-      { "id" => "chatcmpl-9", "choices" => [], "usage" => { "prompt_tokens" => 3, "completion_tokens" => 2 } }
-    ]
+    events = FakeOpenAIAgent.text_chunks("Friday.") + [ FakeOpenAIAgent.completed(usage: { "input_tokens" => 3, "output_tokens" => 2 }, id: "resp_9") ]
     provider = ActiveAI::Provider::OpenAI.new
-    fake = Object.new
-    fake.define_singleton_method(:chat) { |parameters:| chunks.each { |chunk| parameters[:stream].call(chunk, nil) } }
-    provider.instance_variable_set(:@client, fake)
+    provider.instance_variable_set(:@client, FakeOpenAIAgent.client([ [ events, nil ] ]))
     agent = WritingAgent.new(system: "s", message: "when do we ship?")
     agent.define_singleton_method(:provider_instance) { provider }
     agent

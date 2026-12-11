@@ -1,4 +1,5 @@
 require "test_helper"
+require "support/fake_openai_agent"
 
 # max_tokens in the agent DSL: a positive Integer, or :unlimited.
 class MaxTokensTest < ActiveSupport::TestCase
@@ -77,26 +78,35 @@ class MaxTokensTest < ActiveSupport::TestCase
 
   # ── OpenAI and xAI: omit the parameter ───────────────────────────────────────
 
-  def openai_sent(provider_class, max_tokens)
+  def openai_sent(max_tokens)
+    seen = []
+    provider = ActiveAI::Provider::OpenAI.new
+    provider.instance_variable_set(:@client, FakeOpenAIAgent.blocking_client(FakeOpenAIAgent.reply, seen: seen))
+    provider.call(canonical(max_tokens))
+    seen.last
+  end
+
+  def xai_sent(max_tokens)
     sent = nil
     client = Object.new
     client.define_singleton_method(:chat) { |parameters:| sent = parameters; { "choices" => [ { "message" => { "content" => "ok" } } ], "usage" => {} } }
-    provider = provider_class.new
+    provider = ActiveAI::Provider::XAI.new
     provider.instance_variable_set(:@client, client)
     provider.call(canonical(max_tokens))
     sent
   end
 
-  test "OpenAI sends the limit as max_completion_tokens, and nothing at all for :unlimited" do
-    assert_equal 700, openai_sent(ActiveAI::Provider::OpenAI, 700)[:max_completion_tokens]
-    sent = openai_sent(ActiveAI::Provider::OpenAI, :unlimited)
-    assert_not sent.key?(:max_completion_tokens)
+  test "OpenAI sends the limit as max_output_tokens, and nothing at all for :unlimited" do
+    assert_equal 700, openai_sent(700)[:max_output_tokens]
+    sent = openai_sent(:unlimited)
+    assert_not sent.key?(:max_output_tokens)
     assert_not sent.key?(:max_tokens)
+    assert_not sent.key?(:max_completion_tokens)
   end
 
   test "xAI sends max_tokens, and nothing at all for :unlimited" do
-    assert_equal 700, openai_sent(ActiveAI::Provider::XAI, 700)[:max_tokens]
-    sent = openai_sent(ActiveAI::Provider::XAI, :unlimited)
+    assert_equal 700, xai_sent(700)[:max_tokens]
+    sent = xai_sent(:unlimited)
     assert_not sent.key?(:max_tokens)
     assert_not sent.key?(:max_completion_tokens)
   end
