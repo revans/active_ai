@@ -53,7 +53,11 @@ symbols become strings, and it is ready to store or log. (In Ruby, `response.fin
   "run_id": "...",             // String. ActiveAI's own id for the run, shared by every event and log line.
   "latency": 1.045,            // Number. Seconds the whole run took (monotonic clock).
   "start_time": "2026-10-22T19:40:57.278Z", // String. When the run started: ISO 8601, UTC, always 3 millisecond digits.
-  "end_time": "2026-10-22T19:40:58.323Z"    // String. When the run ended, same format.
+  "end_time": "2026-10-22T19:40:58.323Z",   // String. When the run ended, same format.
+  "usage_complete": true,      // true | false | null. Every provider call reported its tokens; false: usage may be less than was billed.
+  "request_digest": "sha256:...", // String or null. A fingerprint of what the call asked: compare calls without storing the prompt.
+  "idempotency": null,         // "sent" | "unsupported" | null. What happened to the idempotency key you gave, if any.
+  "conditions": { }            // Object. The settings the run ran under (never a key): effort, max_tokens, sampling, max_retries, timeout, deadline, extra_requests.
 }
 ```
 
@@ -80,6 +84,10 @@ symbols become strings, and it is ready to store or log. (In Ruby, `response.fin
 | `latency` | number | no | Seconds the run took, rounded to milliseconds. Measured with a monotonic clock. |
 | `start_time` | string | no | When the run started. ISO 8601 UTC with exactly three fractional digits, e.g. `2026-10-22T19:40:57.278Z`. |
 | `end_time` | string | no | When the run ended, same format. |
+| `usage_complete` | boolean | **yes** | `true` when every provider call of the run reported its tokens. `false` when one did not, or a stream was cut off after the provider began (the partial count is in `usage`, but the real bill may be more). `null` when no call reported. See [usage on a failure](#usage-on-a-failure). |
+| `request_digest` | string | **yes** | `"sha256:..."` over what the call asked: model, system prompt, skills, source files, messages, tools, output limit, effort, schema, provider options. Stable across processes and key order. Not the key, retries, timeouts or provider. Two calls with the same digest asked the same thing. |
+| `idempotency` | string | **yes** | `"sent"` when your idempotency key went out in a header the provider honors, `"unsupported"` when you gave one and the provider has no such feature (it was **not** sent), `null` when you gave none. See [providers.md](providers.md#idempotency). |
+| `conditions` | object | no (may be `{}`) | The settings the run ran under, so a comparison can say what it ran under: `effort`, `max_tokens`, `sampling`, `max_retries`, `timeout`, `deadline`, `explain_rejection`, `redact`, `extra_requests` (requests ActiveAI sent beyond the one you asked for), `idempotency_key_given`. Never a credential. A setting you did not set is absent, and means the provider's default. |
 
 `start_time` and `end_time` are set by ActiveAI itself (wall clock, UTC, rounded to the millisecond), not reported by the
 provider, and the format does not depend on any JSON time-precision setting in your app. In Ruby they are `Time` objects;
@@ -102,6 +110,15 @@ The same keys for every provider:
 | `provider_request_id` | string | |
 
 Counts are summed over every provider call in the run. `stop_reason` and `provider_request_id` come from the final call.
+
+### Usage on a failure
+
+A call that fails after the provider began work may still have been billed. ActiveAI reports what the provider said:
+
+- `ActiveAI::ProviderError#usage` is the tokens the provider reported for the failed call (`partial: true` is in the Hash), or `nil`. **`nil` means unknown. It does not mean zero.** A ledger should treat unknown usage on a call that may have been sent as spent at its reserved amount.
+- Tokens a failed call reported are also added to the run's `agent_usage.active_ai` event (`completed: false`) and to `agent.turn_log`.
+- On a `Response`, `usage_complete` says whether `usage` can be trusted as the whole bill.
+- What each provider can report on a broken stream: Anthropic sends input tokens at the start of a stream, so a stream cut mid-answer reports them; OpenAI and xAI send usage last, so a stream cut before the end reports none (`nil`). A `response.failed` event from OpenAI carries usage when the provider sent it.
 
 ### `turn_log`
 
@@ -222,7 +239,11 @@ Latency and token counts vary run to run.
   ],
   "latency": 1.602,
   "start_time": "2026-10-22T19:40:57.278Z",
-  "end_time": "2026-10-22T19:40:58.879Z"
+  "end_time": "2026-10-22T19:40:58.879Z",
+  "usage_complete": true,
+  "request_digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "idempotency": null,
+  "conditions": { "max_tokens": 8096, "extra_requests": 0, "explain_rejection": true, "redact": false }
 }
 ```
 
@@ -281,7 +302,11 @@ Latency and token counts vary run to run.
   ],
   "latency": 1.179,
   "start_time": "2026-10-22T19:41:00.988Z",
-  "end_time": "2026-10-22T19:41:02.167Z"
+  "end_time": "2026-10-22T19:41:02.167Z",
+  "usage_complete": true,
+  "request_digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "idempotency": null,
+  "conditions": { "max_tokens": 8096, "extra_requests": 0, "explain_rejection": true, "redact": false }
 }
 ```
 
@@ -344,7 +369,11 @@ Latency and token counts vary run to run.
   ],
   "latency": 0.786,
   "start_time": "2026-10-22T19:40:58.880Z",
-  "end_time": "2026-10-22T19:40:59.665Z"
+  "end_time": "2026-10-22T19:40:59.665Z",
+  "usage_complete": true,
+  "request_digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "idempotency": null,
+  "conditions": { "max_tokens": 8096, "extra_requests": 0, "explain_rejection": true, "redact": false }
 }
 ```
 
@@ -405,7 +434,11 @@ Latency and token counts vary run to run.
   ],
   "latency": 1.814,
   "start_time": "2026-10-22T19:41:02.167Z",
-  "end_time": "2026-10-22T19:41:03.981Z"
+  "end_time": "2026-10-22T19:41:03.981Z",
+  "usage_complete": true,
+  "request_digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "idempotency": null,
+  "conditions": { "max_tokens": 8096, "extra_requests": 0, "explain_rejection": true, "redact": false }
 }
 ```
 
@@ -467,7 +500,11 @@ because the limit was spent on hidden thinking. On OpenAI that is visible in `us
   ],
   "latency": 1.322,
   "start_time": "2026-10-22T19:40:59.665Z",
-  "end_time": "2026-10-22T19:41:00.988Z"
+  "end_time": "2026-10-22T19:41:00.988Z",
+  "usage_complete": true,
+  "request_digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "idempotency": null,
+  "conditions": { "max_tokens": 8096, "extra_requests": 0, "explain_rejection": true, "redact": false }
 }
 ```
 
@@ -526,7 +563,11 @@ because the limit was spent on hidden thinking. On OpenAI that is visible in `us
   ],
   "latency": 0.872,
   "start_time": "2026-10-22T19:41:03.982Z",
-  "end_time": "2026-10-22T19:41:04.854Z"
+  "end_time": "2026-10-22T19:41:04.854Z",
+  "usage_complete": true,
+  "request_digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "idempotency": null,
+  "conditions": { "max_tokens": 8096, "extra_requests": 0, "explain_rejection": true, "redact": false }
 }
 ```
 
@@ -587,7 +628,11 @@ because the limit was spent on hidden thinking. On OpenAI that is visible in `us
   ],
   "latency": 1.045,
   "start_time": "2026-10-22T19:41:10.100Z",
-  "end_time": "2026-10-22T19:41:10.245Z"
+  "end_time": "2026-10-22T19:41:10.245Z",
+  "usage_complete": true,
+  "request_digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "idempotency": null,
+  "conditions": { "max_tokens": 8096, "extra_requests": 0, "explain_rejection": true, "redact": false }
 }
 ```
 
@@ -682,7 +727,11 @@ because the limit was spent on hidden thinking. On OpenAI that is visible in `us
   ],
   "latency": 1.179,
   "start_time": "2026-10-22T19:41:10.100Z",
-  "end_time": "2026-10-22T19:41:10.379Z"
+  "end_time": "2026-10-22T19:41:10.379Z",
+  "usage_complete": true,
+  "request_digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "idempotency": null,
+  "conditions": { "max_tokens": 8096, "extra_requests": 0, "explain_rejection": true, "redact": false }
 }
 ```
 

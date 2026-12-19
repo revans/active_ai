@@ -1,6 +1,7 @@
 require "digest"
 require "net/http"
 require "json"
+require_relative "failure"
 
 module ActiveAI
   module Provider
@@ -129,6 +130,34 @@ module ActiveAI
         [{ role: "user", content: tool_results }]
       end
 
+      # Whether the provider honors a caller-supplied idempotency key on the endpoint ActiveAI uses, as the provider's own
+      # documentation says (checked 2026-12-19: none of Anthropic, OpenAI or xAI documents one for these endpoints).
+      # A provider that does sets IDEMPOTENCY_HEADER to the header name and the key is sent in it.
+      IDEMPOTENCY_HEADER = nil
+
+      # The settings for the call in progress (an ActiveAI::CallOptions) or nil. Providers read it from the request.
+      attr_reader :call_options
+
+      # :sent when the caller's idempotency key went out in a header the provider honors, :unsupported when one was given
+      # and the provider has no such feature (it was not sent), nil when none was given.
+      def last_idempotency = @idempotency
+
+      # Requests this provider sent for the last call beyond the one the caller asked for (OpenAI's re-send to read a cut-off
+      # error body). The SDK's own retries are not counted here: max_retries: 0 is how a caller rules them out.
+      def last_extra_requests = @extra_requests.to_i
+
+      # Starts a call: takes the per-call settings from the canonical request, forgets any earlier client, and checks
+      # that the settings can be honored. Every provider's call and stream begin with this.
+      def begin_call(canonical)
+        @call_options = canonical[:call]
+        @deadline_at  = canonical[:deadline_at]
+        @extra_requests = 0
+        @known_keys   = Array(@call_options&.api_keys&.values).map(&:reveal)
+        @idempotency  = idempotency_state
+        @client       = nil if @call_options # this call's key, timeout and retries define its client; a call with none keeps what it had
+        check_deadline!(before_send: true)
+      end
+
       PROVIDER_LABELS = { "openai" => "OpenAI", "xai" => "xAI", "anthropic" => "Anthropic" }.freeze
       MAX_PROVIDER_MESSAGE = 600
       # Provider errors sometimes echo a (masked) key: "Incorrect API key provided: sk-proj-****abcd".
@@ -152,6 +181,77 @@ module ActiveAI
         params
       end
 
+      # The API key for this call: the one given for it, else (unless the call forbids it) the app-wide one.
+      def api_key_for_call(provider)
+        secret = call_options&.key_for(provider)
+        return secret.reveal if secret
+
+        if call_options&.strict_keys
+          raise ActiveAI::ConfigurationError,
+            "No API key was given for :#{provider} on this call, and the call does not allow falling back to the app-wide key " \
+            "(strict_keys). Pass api_key: or ActiveAI.with_api_key(#{provider}: key)."
+        end
+        key = ActiveAI.config.api_key_for(provider)
+        (@known_keys ||= []) << key if key.present?
+        key
+      end
+
+      # Seconds left before the whole call's deadline, or nil when it has none.
+      def remaining_budget
+        @deadline_at && (@deadline_at - Process.clock_gettime(Process::CLOCK_MONOTONIC))
+      end
+
+      # How long one request may take: the call's timeout, cut short by what is left of the deadline.
+      def request_timeout
+        [ call_options&.timeout, remaining_budget ].compact.min
+      end
+
+      # Raises ActiveAI::DeadlineExceeded when the deadline has passed. Before a send the request has not left (phase
+      # :not_sent); from inside a stream it has.
+      def check_deadline!(before_send: false)
+        left = remaining_budget
+        return if left.nil? || left > 0
+
+        raise ActiveAI::DeadlineExceeded.new(deadline: call_options&.deadline, phase: before_send ? :not_sent : :sent_no_response)
+      end
+
+      def idempotency_state
+        key = call_options&.idempotency_key
+        return nil unless key
+
+        self.class::IDEMPOTENCY_HEADER ? :sent : :unsupported
+      end
+
+      # The headers a call adds on top of the SDK's own: the idempotency key, for a provider that honors one.
+      def call_headers
+        key = call_options&.idempotency_key
+        header = self.class::IDEMPOTENCY_HEADER
+        key && header ? { header => key } : {}
+      end
+
+      # The sampling settings for this call (temperature, top_p, seed), validated against what the provider takes.
+      # Returns the Hash to put on the wire, with provider-specific names.
+      def sampling_for(canonical, accepts:, rejects_for_model: nil)
+        asked = (canonical[:sampling] || call_options&.sampling || {}).transform_keys(&:to_sym).compact
+        return {} if asked.empty?
+
+        unsupported = asked.keys - accepts
+        if unsupported.any?
+          raise ActiveAI::ConfigurationError, "#{provider_label} does not take #{unsupported.join(', ')} (see docs/providers.md, Sampling); not sent."
+        end
+        if rejects_for_model && canonical[:model].to_s.match?(rejects_for_model)
+          raise ActiveAI::ConfigurationError, "#{provider_label} rejects #{asked.keys.join(', ')} on #{canonical[:model]} (see docs/providers.md, Sampling); not sent."
+        end
+        asked
+      end
+
+      # Raises the ProviderError for what an SDK raised. With redaction on the original exception is not attached either
+      # (its message carries the provider's body), including the one Ruby would attach on its own.
+      def raise_provider_error(error, usage: nil)
+        provider_error = provider_error_from(error, usage: usage)
+        raise provider_error, cause: (provider_error.redacted? ? nil : error)
+      end
+
       def provider_label
         PROVIDER_LABELS.fetch(self.class.provider_name) { self.class.name.demodulize }
       end
@@ -161,23 +261,33 @@ module ActiveAI
       # An HTTP error keeps its status and the provider's own explanation. A failure with no HTTP response
       # (timeout, refused connection) is labelled a network error. Only the status and the error body are
       # read: never request headers or the request body, so neither the API key nor the prompt can leak here.
-      def provider_error_from(error)
+      def provider_error_from(error, usage: nil)
         status, body = http_details(error)
-        return network_failure(error) if status.nil? && defined?(Faraday::Error) && error.is_a?(Faraday::Error)
-        return ActiveAI::ProviderError.new("#{provider_label}: #{clean_message(error.message)}", cause: error) if status.nil?
+        headers  = Failure.headers_of(error)
+        facts    = Failure.facts(error, status: status, headers: headers)
+        redacted = ActiveAI.redact_content?
+        shared   = facts.merge(cause: (redacted ? nil : error), usage: usage, idempotency: @idempotency, redacted: redacted)
+
+        if status.nil?
+          text = redacted ? "no response (#{facts[:timeout] ? 'timed out' : 'connection failed'}, #{facts[:phase]})" : nil
+          message = if redacted then "#{provider_label}: #{text}"
+          elsif defined?(Faraday::Error) && error.is_a?(Faraday::Error) then "Network error: #{clean_message(error.message)}"
+          else "#{provider_label}: #{clean_message(error.message)}"
+          end
+          return ActiveAI::ProviderError.new(message, **shared)
+        end
 
         details = error_details(body)
-        # The provider's own words first; failing that, whatever the SDK said. Never nothing.
-        text = details[:message] || clean_message(error.message)
-        ActiveAI::ProviderError.new(
-          "#{provider_label}: HTTP #{status}#{error_labels(details)}: #{text}",
-          cause: error, status: status.to_i, provider_message: text,
-          type: details[:type], code: details[:code], param: details[:param]
-        )
+        # The provider's own words first; failing that, whatever the SDK said. Never nothing. With redaction on, neither:
+        # a provider can quote the offending input back in a 400.
+        text = redacted ? nil : (details[:message] || clean_message(error.message))
+        message = "#{provider_label}: HTTP #{status}#{error_labels(details)}#{": #{text}" if text}"
+        ActiveAI::ProviderError.new(message, status: status.to_i, provider_message: text,
+          type: details[:type], code: details[:code], param: details[:param], **shared)
       end
 
       def network_failure(error)
-        ActiveAI::ProviderError.new("Network error: #{clean_message(error.message)}", cause: error)
+        ActiveAI::ProviderError.new("Network error: #{clean_message(error.message)}", cause: error, phase: :sent_no_response)
       end
 
       # Faraday errors carry response[:status]/[:body]; the Anthropic SDK's carry #status and #body.
@@ -230,6 +340,7 @@ module ActiveAI
       end
 
       def clean_message(text)
+        text = Array(@known_keys).reduce(text.to_s) { |memo, key| key.length >= 8 ? memo.gsub(key, "[redacted]") : memo }
         text.to_s.gsub(KEY_SHAPED, "[redacted]").gsub(/[[:cntrl:]]+/, " ").squish.truncate(MAX_PROVIDER_MESSAGE)
       end
     end

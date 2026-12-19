@@ -139,6 +139,7 @@ module ActiveAI
     end
 
     def self.fire(event, payload, &block)
+      payload = ActiveAI::Redaction.apply(payload)
       return ActiveSupport::Notifications.instrument(event, payload) unless block
 
       ActiveSupport::Notifications.instrument(event, payload, &block)

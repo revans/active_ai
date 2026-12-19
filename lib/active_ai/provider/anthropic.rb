@@ -57,6 +57,7 @@ module ActiveAI
       attr_reader :last_usage, :last_tool_calls, :last_assistant_content
 
       def call(canonical)
+        begin_call(canonical)
         params   = build_anthropic_params(canonical)
         @last_model = @last_raw_finish_reason = @last_refusal = @last_raw = nil
         response = client.messages.create(**params)
@@ -67,16 +68,18 @@ module ActiveAI
         @last_assistant_content = []
         response.content.first.text
       rescue ::Anthropic::Errors::Error => provider_error
-        raise provider_error_from(provider_error)
+        raise_provider_error(provider_error)
       end
 
       def stream(canonical, &block)
+        begin_call(canonical)
+        message_stream          = nil
         @last_usage             = nil
         @last_tool_calls        = []
         @last_assistant_content = []
         params             = build_anthropic_params(canonical)
         @last_model = @last_raw_finish_reason = @last_refusal = @last_raw = nil
-        message_stream     = client.messages.stream(**params)
+        message_stream = client.messages.stream(**params)
         if canonical[:tool_progress]
           each_progress_event(message_stream) { |event| yield event }
         else
@@ -89,10 +92,21 @@ module ActiveAI
         @last_tool_calls        = extract_tool_calls(accumulated_message)
         @last_assistant_content = extract_assistant_content(accumulated_message)
       rescue ::Anthropic::Errors::Error => provider_error
-        raise provider_error_from(provider_error)
+        raise_provider_error(provider_error, usage: partial_usage(message_stream))
       end
 
       private
+
+      # What a stream that broke had already reported (Anthropic sends input tokens in message_start and output tokens as they
+      # are written). nil when nothing was reported or the SDK cannot say: nil means unknown, never zero.
+      def partial_usage(message_stream)
+        return nil unless message_stream.respond_to?(:accumulated_message)
+
+        usage = extract_usage(message_stream.accumulated_message)
+        usage && usage[:input_tokens] ? usage.merge(partial: true) : nil
+      rescue StandardError
+        nil
+      end
 
       # Text deltas as Strings (as `message_stream.text` gives them), plus { tool_started: } when a tool_use block begins and
       # { tool_progress: } as its JSON input arrives. Only used when the caller asked for tool progress.
@@ -131,6 +145,8 @@ module ActiveAI
         }
         tools = Array(canonical[:tools])
         params[:tools] = tools if tools.any?
+        # Anthropic's API version 2026-10-21, which SDK 2.x sends, rejects temperature and top_p on every model, and has no seed.
+        sampling_for(canonical, accepts: [])
         apply_effort(params, canonical[:effort], canonical[:model])
         apply_structured_output(params, canonical[:response_schema])
         apply_options(params, canonical[:options])
@@ -316,16 +332,26 @@ module ActiveAI
         obj.respond_to?(method) ? obj.public_send(method) : nil
       end
 
+      # What the SDK client is built with beyond the key: this call's retry count, request timeout and host. Left out
+      # when unset, so the SDK's own defaults (2 retries, 10 minutes) apply to a call that did not ask for anything.
+      def client_options
+        options = {}
+        options[:max_retries] = call_options.max_retries unless call_options&.max_retries.nil?
+        options[:timeout]     = request_timeout if request_timeout
+        options[:base_url]    = call_options.base_url if call_options&.base_url
+        options
+      end
+
       def client
         @client ||= begin
-          api_key = ActiveAI.config.api_key_for(:anthropic)
+          api_key = api_key_for_call(:anthropic)
           if api_key.blank?
             raise ActiveAI::ConfigurationError,
               "No API key configured for :anthropic — set ANTHROPIC_API_KEY in ENV, " \
               "add it to Rails credentials under active_ai.anthropic_api_key, or " \
               "register an api_key_resolver in config/initializers/active_ai.rb"
           end
-          ::Anthropic::Client.new(api_key: api_key)
+          ::Anthropic::Client.new(api_key: api_key, **client_options)
         end
       end
     end

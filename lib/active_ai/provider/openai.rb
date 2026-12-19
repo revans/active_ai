@@ -67,6 +67,7 @@ module ActiveAI
       end
 
       def call(canonical)
+        begin_call(canonical)
         reset_last_call
         response  = client.responses.create(parameters: build_params(canonical))
         @last_raw = captured_raw { response }
@@ -74,10 +75,11 @@ module ActiveAI
         raise_failed(response)
         @last_text
       rescue ::OpenAI::Error, Faraday::Error => provider_error
-        raise provider_error_from(provider_error)
+        raise_provider_error(provider_error)
       end
 
       def stream(canonical, &block)
+        begin_call(canonical)
         reset_last_call
         @tool_progress = canonical[:tool_progress]
         @last_raw      = ActiveAI.capture_raw? ? [] : nil # filled as events arrive, so a stream that breaks keeps what came before
@@ -85,12 +87,14 @@ module ActiveAI
         params         = build_params(canonical)
 
         begin
-          client.responses.create(parameters: params.merge(stream: proc { |event, _| @last_raw&.push(event); handle_event(event, state, &block) }))
+          client.responses.create(parameters: params.merge(stream: proc { |event, _| check_deadline!; @last_raw&.push(event); handle_event(event, state, &block) }))
         rescue ::OpenAI::Error, Faraday::Error => provider_error
-          raise explain_rejection(provider_error_from(provider_error), provider_error, params)
+          raise explain_rejection(provider_error_from(provider_error), provider_error, params), cause: (ActiveAI.redact_content? ? nil : provider_error)
         end
 
-        response = state[:response] or raise ActiveAI::ProviderError, "OpenAI: the response stream ended before the answer was finished"
+        response = state[:response] or raise ActiveAI::ProviderError.new(
+          "OpenAI: the response stream ended before the answer was finished", phase: :sent_no_response, idempotency: @idempotency
+        )
         settle(response, state[:items].sort.map(&:last).presence || Array(response["output"]), text: state[:text], refusal: state[:refusal])
         raise_failed(response)
         @last_text
@@ -143,6 +147,9 @@ module ActiveAI
           params[:text] = { format: { type: "json_schema", name: schema[:name], schema: schema[:schema], strict: schema.fetch(:strict, true) }.merge(schema.slice(:description)) }
         end
 
+        # /v1/responses takes temperature and top_p (not on models that reason) and has no seed.
+        params.merge!(sampling_for(canonical, accepts: %i[temperature top_p], rejects_for_model: REASONING_MODELS))
+
         options = Hash(canonical[:options]).symbolize_keys
         effort  = options.key?(:reasoning_effort) ? options.delete(:reasoning_effort) : (default_effort_for(canonical[:model], canonical[:effort]) unless options.key?(:reasoning))
         params[:reasoning] = { effort: effort.to_s } if effort.present?
@@ -188,7 +195,7 @@ module ActiveAI
           raise stream_error(event["message"], event["code"], event["param"], event["type"])
         when "response.failed"
           failure = event.dig("response", "error") || {}
-          raise stream_error(failure["message"], failure["code"], nil, "response.failed")
+          raise stream_error(failure["message"], failure["code"], nil, "response.failed", usage: normalize_usage(event["response"] || {}))
         when "response.output_item.added"
           item = event["item"] || {}
           if item["type"] == "function_call"
@@ -215,9 +222,11 @@ module ActiveAI
         end
       end
 
-      def stream_error(message, code, param, type)
-        text = clean_message(message.presence || "Unknown provider error")
-        ActiveAI::ProviderError.new("OpenAI error (#{code || type}): #{text}", provider_message: text, code: code, param: param, type: type)
+      def stream_error(message, code, param, type, usage: nil)
+        redacted = ActiveAI.redact_content?
+        text = redacted ? nil : clean_message(message.presence || "Unknown provider error")
+        ActiveAI::ProviderError.new("OpenAI error (#{code || type})#{": #{text}" if text}", provider_message: text, code: code, param: param,
+          type: type, phase: :sent_no_response, usage: usage, idempotency: @idempotency, redacted: redacted)
       end
 
       # Fills the readers from the finished response and its items.
@@ -239,7 +248,7 @@ module ActiveAI
         return unless response["status"] == "failed" || response["error"].present?
 
         failure = response["error"] || {}
-        raise stream_error(failure["message"], failure["code"], nil, "response.failed")
+        raise stream_error(failure["message"], failure["code"], nil, "response.failed", usage: normalize_usage(response))
       end
 
       def parse_arguments(arguments)
@@ -269,6 +278,8 @@ module ActiveAI
       # more, not streamed and limited to a few tokens, to get OpenAI's whole explanation. If that is accepted after
       # all, or fails differently, the first error stands.
       def explain_rejection(error, provider_error, params)
+        return error unless call_options.nil? || call_options.explain_rejection?
+        return error if ActiveAI.redact_content? # the second request exists to read the provider's text, which redaction withholds
         return error unless error.status && error.status.between?(400, 499) && ![ 408, 429 ].include?(error.status)
         return error if error.type || error.code || error.param # the first chunk already carried the structured fields
 
@@ -276,6 +287,7 @@ module ActiveAI
         return error if body.is_a?(Hash)
 
         begin
+          @extra_requests += 1
           client.responses.create(parameters: params.except(:stream).merge(max_output_tokens: 16))
           error
         rescue ::OpenAI::Error, Faraday::Error => again
@@ -288,7 +300,7 @@ module ActiveAI
 
       def client
         @client ||= begin
-          api_key = ActiveAI.config.api_key_for(:openai)
+          api_key = api_key_for_call(:openai)
           if api_key.blank?
             raise ActiveAI::ConfigurationError,
               "No API key configured for :openai — set OPENAI_API_KEY in ENV, " \
@@ -299,8 +311,14 @@ module ActiveAI
         end
       end
 
+      # What the client is built with beyond the key: this call's request timeout, host and extra headers. ruby-openai has
+      # no retry of its own, so max_retries has nothing to switch off here.
       def client_options
-        {}
+        options = {}
+        options[:request_timeout] = request_timeout if request_timeout
+        options[:uri_base]        = call_options.base_url if call_options&.base_url
+        options[:extra_headers]   = call_headers if call_headers.any?
+        options
       end
     end
   end

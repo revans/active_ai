@@ -15,6 +15,8 @@ module ActiveAI
       # The parameter that carries the output limit. Subclasses whose API still expects `max_tokens` set it
       # (see XAI).
       OUTPUT_LIMIT_PARAMETER = :max_completion_tokens
+      # Sampling settings the wire takes (see docs/providers.md).
+      SAMPLING = %i[temperature top_p seed].freeze
       FINISH_REASONS = {
         "stop" => :complete, "length" => :truncated, "tool_calls" => :tool_use, "function_call" => :tool_use,
         "content_filter" => :refused
@@ -27,6 +29,7 @@ module ActiveAI
       def last_text;              @last_text.to_s; end
 
       def call(canonical)
+        begin_call(canonical)
         @last_tool_calls        = []
         @last_assistant_content = []
         @last_text              = ""
@@ -39,10 +42,11 @@ module ActiveAI
         @last_refusal           = response.dig("choices", 0, "message", "refusal").presence
         (@last_text = response.dig("choices", 0, "message", "content"))
       rescue ::OpenAI::Error, Faraday::Error => provider_error
-        raise provider_error_from(provider_error)
+        raise_provider_error(provider_error)
       end
 
       def stream(canonical, &block)
+        begin_call(canonical)
         @last_tool_calls        = []
         @last_assistant_content = []
         @last_text              = ""
@@ -52,7 +56,7 @@ module ActiveAI
         @last_raw = ActiveAI.capture_raw? ? [] : nil # filled as chunks arrive, so a stream that breaks keeps what came before
 
         params = build_params(canonical).merge(
-          stream:         proc { |chunk, _| @last_raw&.push(chunk); handle_chunk(chunk, accumulator, &block) },
+          stream:         proc { |chunk, _| check_deadline!; @last_raw&.push(chunk); handle_chunk(chunk, accumulator, &block) },
           stream_options: { include_usage: true }
         )
 
@@ -62,7 +66,7 @@ module ActiveAI
         record_streamed_facts(accumulator)
         finalize_tool_calls(accumulator)
       rescue ::OpenAI::Error, Faraday::Error => provider_error
-        raise provider_error_from(provider_error)
+        raise_provider_error(provider_error, usage: partial_usage(accumulator))
       end
 
       # Formats the OpenAI assistant turn for the agentic loop history.
@@ -115,6 +119,7 @@ module ActiveAI
           model:    canonical[:model],
           messages: messages
         }
+        params.merge!(sampling_for(canonical, accepts: self.class::SAMPLING))
         # No limit, or :unlimited, sends no limit parameter: the model writes up to its own maximum.
         limit = canonical[:max_tokens]
         params[self.class::OUTPUT_LIMIT_PARAMETER] = limit unless limit.nil? || limit == ActiveAI::UNLIMITED
@@ -161,7 +166,11 @@ module ActiveAI
         if (error = chunk["error"])
           code    = error["code"] || error["type"] || "unknown"
           message = error["message"] || "Unknown provider error"
-          raise ActiveAI::ProviderError, "OpenAI error (#{code}): #{message}"
+          redacted = ActiveAI.redact_content?
+          text     = redacted ? nil : clean_message(message)
+          raise ActiveAI::ProviderError.new("OpenAI error (#{code})#{": #{text}" if text}", provider_message: text, code: error["code"],
+            type: error["type"], param: error["param"], phase: :sent_no_response, usage: partial_usage(accumulator),
+            idempotency: @idempotency, redacted: redacted)
         end
 
         choices = chunk["choices"] || []
@@ -252,6 +261,14 @@ module ActiveAI
           "finish_reason" => response.dig("choices", 0, "finish_reason"),
           "id"            => response["id"]
         ))
+      end
+
+      # What a stream that broke had already reported (the usage chunk comes last, so usually nothing). nil is unknown, not zero.
+      def partial_usage(accumulator)
+        usage = normalize_usage(accumulator || {})
+        usage && usage[:input_tokens].to_i.positive? ? usage.merge(partial: true) : nil
+      rescue StandardError
+        nil
       end
 
       def normalize_usage(raw)

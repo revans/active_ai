@@ -131,6 +131,15 @@ class ProviderErrorsTest < ActiveSupport::TestCase
     assert_match(/\ANetwork error: Failed to open TCP connection/, raised.message)
     assert_nil raised.status
     assert raised.network?
+    # A connection failure with no recognizable cause cannot be placed, so it counts as possibly sent: not safe to retry.
+    assert_equal :sent_no_response, raised.phase
+    refute raised.retryable?
+  end
+
+  test "a connection failure whose cause is a refused connection never left the machine, so it is retryable" do
+    refused = Faraday::ConnectionFailed.new(Errno::ECONNREFUSED.new("connect(2) for api.openai.com:443"))
+    raised = raised_by(provider_failing_with(ActiveAI::Provider::OpenAI, refused))
+    assert_equal :not_sent, raised.phase
     assert raised.retryable?
   end
 
