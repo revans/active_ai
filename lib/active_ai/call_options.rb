@@ -57,6 +57,13 @@ module ActiveAI
         raise ArgumentError, "sampling must be a Hash like { temperature: 0.2 }, got #{options[:sampling].class}" unless options[:sampling].is_a?(Hash)
         bad = options[:sampling].keys.map(&:to_sym) - %i[temperature top_p seed]
         raise ArgumentError, "unknown sampling setting(s): #{bad.map(&:inspect).join(', ')} (known: temperature, top_p, seed)" if bad.any?
+
+        options[:sampling].each do |name, value|
+          next if value.nil?
+
+          ok = name.to_sym == :seed ? value.is_a?(Integer) : (value.is_a?(Numeric) && value.to_f.finite?)
+          raise ArgumentError, "sampling #{name} must be #{name.to_sym == :seed ? 'an Integer' : 'a finite number'}, got #{value.inspect}" unless ok
+        end
       end
     end
     private_class_method :validate!

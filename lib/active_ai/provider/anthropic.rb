@@ -60,7 +60,7 @@ module ActiveAI
         begin_call(canonical)
         params   = build_anthropic_params(canonical)
         @last_model = @last_raw_finish_reason = @last_refusal = @last_raw = nil
-        response = client.messages.create(**params)
+        response = client.messages.create(**with_call_headers(params))
         @last_usage             = extract_usage(response)
         record_facts(response)
         @last_raw               = captured_raw { raw_message(response) }
@@ -79,7 +79,7 @@ module ActiveAI
         @last_assistant_content = []
         params             = build_anthropic_params(canonical)
         @last_model = @last_raw_finish_reason = @last_refusal = @last_raw = nil
-        message_stream = client.messages.stream(**params)
+        message_stream = client.messages.stream(**with_call_headers(params))
         if canonical[:tool_progress]
           each_progress_event(message_stream) { |event| yield event }
         else
@@ -340,6 +340,13 @@ module ActiveAI
 
       # What the SDK client is built with beyond the key: this call's retry count, request timeout and host. Left out
       # when unset, so the SDK's own defaults (2 retries, 10 minutes) apply to a call that did not ask for anything.
+      # Adds the call's extra headers (the idempotency key, for a provider that honors one) to a request, the SDK's way.
+      def with_call_headers(params)
+        return params if call_headers.empty?
+
+        params.merge(request_options: (params[:request_options] || {}).merge(extra_headers: call_headers))
+      end
+
       def client_options
         options = {}
         options[:max_retries] = call_options.max_retries unless call_options&.max_retries.nil?
