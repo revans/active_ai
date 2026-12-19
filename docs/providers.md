@@ -182,14 +182,18 @@ Every failure from a provider SDK is raised as `ActiveAI::ProviderError`, and it
 
 ```ruby
 rescue ActiveAI::ProviderError => error
-  error.message           # => "OpenAI: HTTP 400: Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead."
-  error.status            # => 400    (nil when no HTTP response came back: timeout, refused connection)
-  error.provider_message  # => "Unsupported parameter: ..."   the provider's own text, cleaned
-  error.type              # => "invalid_request_error"        when the provider sent them
-  error.code              # => "unsupported_parameter"
-  error.param             # => "max_tokens"
-  error.retryable?        # => false  (true for network failures, 429 and 5xx)
-  error.cause             # the original SDK exception
+  error.message             # => "OpenAI: HTTP 400: Unsupported parameter: 'max_tokens' is not supported with this model. ..."
+  error.status              # => 400    (nil when no HTTP response came back: timeout, refused connection)
+  error.provider_message    # => "Unsupported parameter: ..."   the provider's own text, cleaned
+  error.type                # => "invalid_request_error"        when the provider sent them
+  error.code                # => "unsupported_parameter"
+  error.param               # => "max_tokens"
+  error.phase               # => :responded   (:not_sent | :sent_no_response | :responded)
+  error.retry_after         # => 7            seconds, nil when the provider gave none
+  error.provider_request_id # => "req_011..."
+  error.usage               # => nil          tokens the provider reported before it failed
+  error.retryable?          # => false
+  error.cause               # the original SDK exception (nil when withheld: redaction on, or a key given for the call)
 end
 ```
 
@@ -197,12 +201,53 @@ end
 - While streaming, the SDK delivers an error body in pieces and the exception keeps only the first part, so the JSON
   can be cut off mid-object. Fields that arrived whole are still read; one cut off mid-value is not half-reported.
 - If the body has no usable explanation, the SDK's own message is used. The message is never reduced to a bare status.
-- What is read: the status and the error body, nothing else. Request headers and the request body (your key and
-  your prompt) are never read. Anything shaped like an API key in the provider's text is replaced with `[redacted]`,
-  control characters are flattened, and the message is capped at `Provider::Base::MAX_PROVIDER_MESSAGE` characters.
+- What is read: the status, the error body, and the `Retry-After`, `retry-after-ms`, `request-id` and `x-request-id` headers.
+  Request headers and the request body (your key and your prompt) are never read. Anything shaped like an API key in the provider's
+  text, and any key you gave for the call, is replaced with `[redacted]`; control characters are flattened and the message is
+  capped at `Provider::Base::MAX_PROVIDER_MESSAGE` characters.
 - `Concerns::Streamable` sends `provider_message` to the browser when there is one.
 
----
+### How each failure is classified
+
+`phase` says whether the provider may have billed the request. See [call-options.md](call-options.md#what-a-failure-tells-you) for what
+each phase means and how `retryable?` follows from it. Where the exceptions come from, by provider:
+
+| What happened | Anthropic SDK | OpenAI / xAI (`ruby-openai`, Faraday) | `phase` |
+|---|---|---|---|
+| Connection refused, DNS failure, unreachable host or network, connect timeout | `APIConnectionError` caused by `ECONNREFUSED`, `SocketError`, `Net::OpenTimeout`... | `Faraday::ConnectionFailed` (original in `wrapped_exception`) | `:not_sent` |
+| TLS handshake failure | `APIConnectionError` caused by `OpenSSL::SSL::SSLError` ("SSL_connect...") | `Faraday::SSLError` | `:not_sent` |
+| Read or write timeout | `APITimeoutError` caused by `Net::ReadTimeout` | `Faraday::TimeoutError` | `:sent_no_response` |
+| Connection reset, broken pipe, EOF | `APIConnectionError` caused by `ECONNRESET`, `EPIPE`, `EOFError` | `Faraday::ConnectionFailed` | `:sent_no_response` |
+| Stream cut after it began, or ended without finishing | `ProviderError` raised by the provider | same | `:sent_no_response` |
+| Error status (4xx, 5xx) | a subclass of `APIStatusError` | `Faraday::ClientError`, `Faraday::ServerError` | `:responded` |
+| Anything not recognised | any other exception | any other exception | `:sent_no_response` |
+
+The cause chain, including Faraday's `wrapped_exception`, is walked. "Sent" evidence wins over "not sent" evidence, so a read timeout
+that sits next to a refused connection in the chain is `:sent_no_response`.
+
+A stream that fails after it began carries the tokens the provider had reported (`error.usage`, with `partial: true`). Anthropic
+reports input tokens at `message_start`; OpenAI's `response.failed` event carries a usage object when it has one. When the
+provider reported nothing, `usage` is `nil` (unknown), never zero.
+
+### Idempotency
+
+`idempotency_key:` is sent in the provider's idempotency header when the provider has one (`Provider::Base::IDEMPOTENCY_HEADER`).
+**None of the built-in providers does** (checked against the Anthropic API reference 2026-12-19; no OpenAI or xAI documentation was found), so the
+key is not sent, `Response#idempotency` and `ProviderError#idempotency` are `:unsupported`, and a `:sent_no_response` failure stays not retryable.
+A custom provider (or a future built-in one) that sets `IDEMPOTENCY_HEADER = "Idempotency-Key"` gets the key sent on every attempt, including the
+SDK's own retries, and `:sent_no_response` failures become retryable.
+
+### Sampling
+
+`sampling: { temperature:, top_p:, seed: }` is validated per provider and either sent or refused with `ConfigurationError` **before any request**.
+
+| Provider | temperature | top_p | seed |
+|---|---|---|---|
+| Anthropic (API version 2026-10-21) | refused (400 on every model) | refused | refused (no seed) |
+| OpenAI `/v1/responses` | yes, except on reasoning models (`o*`, `gpt-5*`, `gpt-6*`) | same | refused |
+| xAI | yes | yes | yes |
+
+`top_k` is not accepted anywhere. Values must be finite numbers (`seed`: an Integer). `Response#conditions[:sampling]` records what was sent.
 
 ## Finish reasons
 

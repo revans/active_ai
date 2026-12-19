@@ -78,12 +78,12 @@ module ActiveAI
         full_response
       rescue => stream_error
         @stream_errored = true
-        Rails.logger.error("stream_conversation failed: #{stream_error.class} #{stream_error.message}")
+        Rails.logger.error("stream_conversation failed: #{stream_error.class}#{" #{stream_error.message}" unless ActiveAI.redact_content?}")
         response.stream.write("data: #{JSON.generate(error: stream_error_message(stream_error))}\n\n") rescue nil
         begin
           on_error&.call(stream_error)
         rescue => callback_error
-          Rails.logger.error("stream_agent on_error callback failed: #{callback_error.class} #{callback_error.message}")
+          Rails.logger.error("stream_agent on_error callback failed: #{callback_error.class}#{" #{callback_error.message}" unless ActiveAI.redact_content?}")
         end
         full_response
       ensure

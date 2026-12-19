@@ -78,6 +78,7 @@ Fires before every provider call, sharing its `span_id` with the `agent_turn.act
 | `:response_schema` | Hash\|nil | The structured-output schema, when the agent declares one |
 | `:options` | Hash\|nil | Provider options (`provider_options`) for this provider |
 | `:cacheable` | Hash | Which sections were marked for prompt caching |
+| `:request_digest` | String | `"sha256:..."` over what the stream asks (the same as `Response#request_digest`) *(first request only)* |
 | `:context` | Hash | Whatever the agent's `#call_context` returns |
 
 ### `agent_complete.active_ai`

@@ -240,6 +240,27 @@ module ActiveAI
         raise ArgumentError,
           "#{self.class.name}#stream requires a block — use: agent.stream { |event| ... }" unless block_given?
 
+        within_call_scope { |call| run_stream(call, tool_progress: tool_progress, &block) }
+      end
+
+      # Settings for this agent's calls and nobody else's: whose key pays, how many retries the SDK may make, how long it may
+      # take, whether the content stays out of events and logs. See ActiveAI::CallOptions for the fields; they layer over
+      # ActiveAI.with_call and win over it. Returns the agent, so it chains:
+      #
+      #   WritingAgent.new(message: "hi").with_call_options(api_key: org.key, max_retries: 0, deadline: 30).generate
+      def with_call_options(**options)
+        layer = ActiveAI::CallOptions.build(provider: resolved_provider, **options)
+        @call_options = @call_options ? @call_options.merge(layer) : layer
+        self
+      end
+
+      # What the calls of this agent run with: the enclosing ActiveAI.with_call settings with this agent's own over them, or nil.
+      def effective_call_options
+        scope = ActiveAI.call_scope
+        scope && @call_options ? scope.merge(@call_options) : (@call_options || scope)
+      end
+
+      def run_stream(call, tool_progress: false, &block)
         @last_tool_call_results = []
         @turn_usages = []
         @turn_log = []
@@ -247,6 +268,10 @@ module ActiveAI
         @messages_announced = 0
         params   = build_params
         params   = params.merge(tool_progress: true) if tool_progress
+        @request_digest = ActiveAI::RequestDigest.of(params)
+        @extra_requests = 0
+        @call_in_force  = call
+        deadline_at = call&.deadline && Process.clock_gettime(Process::CLOCK_MONOTONIC) + call.deadline
         @last_sent_messages  = params[:messages]
         @last_system_prompt  = params[:system]
         messages = params[:messages]
@@ -280,16 +305,27 @@ module ActiveAI
               turn_text = +""
               turn_span = ActiveAI::Instrumentation.leaf_span(type: :provider_call, name: resolved_provider)
               announce_request(params, messages, turn_span)
+              turn_params = params.merge(messages: messages)
+              turn_params = turn_params.merge(call: call, deadline_at: deadline_at) if call
+              # When this request's timeout is the time left of the deadline (not a shorter timeout of its own), a timeout is the deadline.
+              deadline_bound = deadline_at && (call.timeout.nil? || deadline_at - Process.clock_gettime(Process::CLOCK_MONOTONIC) <= call.timeout)
               begin
-                @last_provider_instance.stream(params.merge(messages: messages)) do |event|
+                @last_provider_instance.stream(turn_params) do |event|
                   turn_text << event if event.is_a?(String)
                   block.call(event)
                 end
               rescue StandardError => error
+                converted = deadline_bound ? as_deadline_error(error, call) : nil
                 # The prompt already went out under this span, so the turn is filed under it too — with what the
-                # model said before it broke, and why it broke.
-                record_turn(turn_text, [], usage: nil, interrupted: true, span: turn_span, error: error)
+                # model said before it broke, and why it broke. Tokens the provider reported for the broken call count
+                # as spent: a partial stream that was billed must not look free.
+                spent = (converted || error).respond_to?(:usage) ? (converted || error).usage : nil
+                record_turn(turn_text, [], usage: spent, interrupted: true, span: turn_span, error: converted || error)
+                @turn_usages << spent if spent
+                raise converted, cause: error if converted
                 raise
+              ensure
+                @extra_requests += @last_provider_instance.last_extra_requests if @last_provider_instance.respond_to?(:last_extra_requests)
               end
               @turn_usages << @last_provider_instance.last_usage
 
@@ -325,6 +361,10 @@ module ActiveAI
       # Fires active_ai.agent.complete (or active_ai.orchestrator.route for Orchestrator subclasses).
       # before_complete and after_complete callbacks fire around the stream loop.
       def complete
+        within_call_scope { run_complete }
+      end
+
+      def run_complete
         result = nil
 
         ActiveAI::Instrumentation.instrument(complete_event_name, build_complete_payload(ActiveAI::Instrumentation.current_caller),
@@ -418,6 +458,24 @@ module ActiveAI
 
       private
 
+      # Runs the block with the call settings in force and, when they ask for it, content redaction on. Yields the settings
+      # (an ActiveAI::CallOptions) or nil. complete and stream both come through here, so the events of the whole run,
+      # including agent_complete, are redacted when the call is.
+      def within_call_scope
+        call = effective_call_options
+        return yield(call) unless call&.redact? && !ActiveAI.redact_content?
+
+        ActiveAI.redacting_content(true) { yield(call) }
+      end
+
+      # The deadline error for a provider timeout that was the deadline cutting the request short; nil for any other error.
+      def as_deadline_error(error, call)
+        return nil unless error.is_a?(ActiveAI::ProviderError) && !error.is_a?(ActiveAI::DeadlineExceeded) && error.timeout?
+
+        ActiveAI::DeadlineExceeded.new(deadline: call.deadline, phase: error.phase, usage: error.usage, idempotency: error.idempotency,
+          provider_request_id: error.provider_request_id, cause: (error.cause_withheld? ? nil : error), cause_withheld: error.cause_withheld?)
+      end
+
       # Builds the canonical params hash for the provider. Calls build_system_prompt,
       # skill_context, validate_history!, and build_messages — override those hooks
       # rather than this method.
@@ -489,6 +547,7 @@ module ActiveAI
           context:         call_context
         }
         payload.merge!(params.slice(*REQUEST_SETTINGS)) if first
+        payload[:request_digest] = @request_digest if first
         @messages_announced = messages.size
 
         ActiveAI::Instrumentation.instrument("agent_request.active_ai", payload, span: span)
@@ -540,8 +599,27 @@ module ActiveAI
           model: fact.(:last_model), finish_reason: finish, raw_finish_reason: fact.(:last_raw_finish_reason),
           refusal: fact.(:last_refusal), usage: usage, turns: @turn_usages.to_a.size, request_id: usage&.dig(:provider_request_id),
           tool_calls: last_tool_call_results, latency: latency.round(3), start_time: start_time, end_time: end_time,
-          turn_log: turn_log, run_id: @last_run_id, raw: @raw_turns.to_a
+          turn_log: turn_log, run_id: @last_run_id, raw: @raw_turns.to_a,
+          usage_complete: usage_complete?, request_digest: @request_digest, idempotency: last_idempotency,
+          conditions: call_conditions
         )
+      end
+
+      # Every provider call of the run reported its tokens, none of them cut off. false means the usage on the Response may
+      # be less than was billed; nil when there was no call to report on.
+      def usage_complete?
+        usages = @turn_usages.to_a
+        usages.any? ? usages.all? { |usage| usage && !usage[:partial] } : nil
+      end
+
+      def last_idempotency
+        @last_provider_instance.last_idempotency if @last_provider_instance.respond_to?(:last_idempotency)
+      end
+
+      # The conditions this run ran under, for a comparison to state: the settings, never a credential.
+      def call_conditions
+        { effort: resolved_effort&.to_s, max_tokens: resolved_max_tokens, extra_requests: @extra_requests.to_i }
+          .merge(@call_in_force&.conditions || {}).compact
       end
 
       # Only a finished answer is parsed; for a cut-off or refused one the finish reason is the explanation.
@@ -652,7 +730,7 @@ module ActiveAI
           end
         rescue => tool_error
           Rails.logger.error(
-            "ActiveAI: tool #{tool_call[:name]} raised #{tool_error.class}: #{tool_error.message}"
+            "ActiveAI: tool #{tool_call[:name]} raised #{tool_error.class}#{": #{tool_error.message}" unless ActiveAI.redact_content?}"
           )
           "Error: #{tool_error.class} — #{tool_error.message}"
         end

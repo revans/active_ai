@@ -14,6 +14,10 @@ module ActiveAI
   #   response.start_time        # when the run started: a UTC Time, to the millisecond, set by ActiveAI
   #   response.end_time          # when the run ended; as_json renders both as ISO 8601 with milliseconds
   #   response.turn_log          # what the model said and asked for in each turn, in order (text is every turn's text joined)
+  #   response.usage_complete    # true when every provider call of the run reported its tokens; false when some may be missing (usage can be less than was billed); nil when no call reported
+  #   response.request_digest    # sha256 of what the call asked (system, messages, tools, settings), to compare calls without storing them
+  #   response.idempotency       # :sent, :unsupported or nil: what happened to the idempotency key the caller gave, if any
+  #   response.conditions        # the settings the run ran under (effort, max_tokens, sampling, max_retries, timeout, deadline, extra_requests), never a key
   #   response.raw               # what the provider sent back, untouched, one entry per turn: [] unless ActiveAI.capture_raw is on.
   #                              # Only replies, never the request or earlier turns. Not in as_json: it is a second copy of the answer.
   #
@@ -22,10 +26,14 @@ module ActiveAI
   Response = Data.define(
     :text, :data, :data_error, :provider, :requested_model, :model,
     :finish_reason, :raw_finish_reason, :refusal, :usage, :turns,
-    :request_id, :tool_calls, :latency, :start_time, :end_time, :turn_log, :run_id, :raw
+    :request_id, :tool_calls, :latency, :start_time, :end_time, :turn_log, :run_id, :raw,
+    :usage_complete, :request_digest, :idempotency, :conditions
   ) do
     # turn_log is optional so a Response built before it existed (a test double, a stored one) still loads.
-    def initialize(turn_log: [], run_id: nil, raw: [], **fields) = super(turn_log: turn_log, run_id: run_id, raw: raw, **fields)
+    def initialize(turn_log: [], run_id: nil, raw: [], usage_complete: nil, request_digest: nil, idempotency: nil, conditions: {}, **fields)
+      super(turn_log: turn_log, run_id: run_id, raw: raw, usage_complete: usage_complete, request_digest: request_digest,
+            idempotency: idempotency, conditions: conditions, **fields)
+    end
 
     # The other way round from as_json: a Response from the Hash (or its JSON) an app stored, with symbols, times and the keys the
     # code reads (usage, tool_calls, turn_log entries) restored. `raw` is not in as_json; pass it in the hash to bring it back.
@@ -46,7 +54,9 @@ module ActiveAI
         raw_finish_reason: hash["raw_finish_reason"], refusal: hash["refusal"], usage: symbolize.(hash["usage"]), turns: hash["turns"],
         request_id: hash["request_id"], tool_calls: Array(hash["tool_calls"]).map(&symbolize), latency: hash["latency"],
         start_time: hash["start_time"] && Time.iso8601(hash["start_time"]), end_time: hash["end_time"] && Time.iso8601(hash["end_time"]),
-        turn_log: Array(hash["turn_log"]).map(&turn), run_id: hash["run_id"], raw: Array(hash["raw"])
+        turn_log: Array(hash["turn_log"]).map(&turn), run_id: hash["run_id"], raw: Array(hash["raw"]),
+        usage_complete: hash["usage_complete"], request_digest: hash["request_digest"], idempotency: hash["idempotency"]&.to_sym,
+        conditions: symbolize.(hash["conditions"]) || {}
       )
     end
 
