@@ -91,6 +91,28 @@ The addendum above was written against anthropic 1.50.0. `bundle outdated` showe
 4. R5: add "is a provider instance per call?" as the question that decides the isolation risk.
 5. Move R1, R3 and R5 first in any order, as the brief already says. R1 is the cheapest: the settings already exist in the SDK.
 
+## Concerns to keep in mind when building these (judgment from reading the source, 2026-12-19; none of it tested)
+
+The aim is that existing apps keep working and the evaluation feature gets the strict behavior. Each item says what to do about it.
+
+1. **Safer defaults change behavior for current users.**
+   - `retryable?` is true today for any failure with no status. Making it false for `:sent_no_response` fixes a double-charge risk, but an app that relies on the old value will stop retrying those errors. Ship it with a changelog note and a version bump, and say which errors changed.
+   - `max_retries: 0` must be per call and opt-in. As a default it would remove the SDK's retry resilience for every ordinary user.
+   - The default timeout for generation should stay as it is unless the caller sets one.
+2. **Content-silencing is a trade, so it stays a switch and never a default.**
+   - In that mode the event log cannot rebuild a request, and `AIEvent.request_for` (from `active_ai:event_log`) depends on content. Say so in the docs, and keep the ids and a digest so a request can still be matched.
+   - The mode must cover the error path too (`provider_message`, `agent_turn`'s `error:`, and the `Rails.logger.error` lines), not only the content keys. Test it with a failing call.
+3. **Per-call key (R5) must make the safe path the only path for evaluation.**
+   - A thin wrapper that leaves the global resolver and the memoized `@client` available is an easy way to leak one organization's key to another's job.
+   - Before building, check whether a provider instance is created per call or shared (`provider_instance` returns `provider_class.new`). If it is shared, the per-call key needs its own client, never the memoized one.
+   - The key must not reach the `Response`, events, logs or job arguments.
+4. **R3 defaults to the unsafe-looking side on purpose.** Anything the mapping cannot place is `:sent_no_response`, never `:not_sent`. A wrong `:not_sent` means a double charge. A wrong `:sent_no_response` only means a missed retry. Add the test that a read timeout is never `:not_sent`.
+5. **More code means more upkeep, and stubs do not prove live behavior.** Per-call keys, phases and a silent mode touch both providers and every event. The SDK upgrade showed that 747 stubbed tests passing says little about a live call. For each requirement, add at least one test against a stubbed transport, and run one live call by hand before release.
+6. **Hidden requests are the real danger, so count them.** The Anthropic SDK retries on its own, and the OpenAI provider's `explain_rejection` resends a rejected request. Any code path that can send a second request must either be switchable off per call or report that it did. Look for others before declaring R1 done.
+7. **The gemspec has no version bounds.** Both SDKs are unconstrained, so a user's `bundle update` can move the SDK under the gem. Consider `~> 2.0` for anthropic, and re-run the live checks when either SDK changes major version.
+8. **Order, as in the brief:** R1, R3 and R5 first, then R2, R6 and R7, then the rest. Nothing should make a live evaluation call before R1, R3 and R5 are in and tested.
+9. **Do not break the safe parts.** The brief lists what must not change: `Response` fields, the `ProviderError` fields, truncation and refusal as ordinary responses, the unified `effort` setting and the `TestHelper` stubs. Run the full suite after each requirement, not at the end.
+
 ## Not checked
 
 R2 for OpenAI and xAI, R8, R9, R10, the xAI provider's client, `log_subscriber.rb`, and how `@system` is set from outside. No test or call was run.
