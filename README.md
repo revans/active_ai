@@ -94,7 +94,10 @@ end
 | Structured output | `response_schema` + `complete_structured`, `provider_options` | [docs/agents.md](docs/agents.md) |
 | Tools | Custom executable functions | [docs/tools.md](docs/tools.md) |
 | Built-in Tools | WebSearch, WebPageReader, RecordQuery (read-only ActiveRecord access) | [docs/built-in-tools.md](docs/built-in-tools.md) |
-| Providers | Anthropic, OpenAI, xAI, custom | [docs/providers.md](docs/providers.md) |
+| Providers | Anthropic, OpenAI, xAI, custom; error phases, idempotency, sampling | [docs/providers.md](docs/providers.md) |
+| Call options | Per-call key, retries, timeout, deadline, redaction; `ActiveAI.generate` for one exact call | [docs/call-options.md](docs/call-options.md) |
+| Redaction | No prompt, answer or error text in events, logs or errors | [docs/redaction.md](docs/redaction.md) |
+| Decision log | Why the per-call features are built the way they are | [docs/decisions/agenticteams-requirements.md](docs/decisions/agenticteams-requirements.md) |
 | Prompt Files | ERB templates, partials, namespaced loading | [docs/prompt-files.md](docs/prompt-files.md) |
 | Workflows | Multi-agent sequential coordination | [docs/workflows.md](docs/workflows.md) |
 | Orchestration | Meta-agent routing to agents and workflows | [docs/orchestration.md](docs/orchestration.md) |
