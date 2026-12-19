@@ -34,7 +34,7 @@ module ActiveAI
         @last_assistant_content = []
         @last_text              = ""
         @last_model = @last_raw_finish_reason = @last_refusal = @last_raw = nil
-        response    = client.chat(parameters: build_params(canonical))
+        response    = with_deadline { client.chat(parameters: build_params(canonical)) }
         @last_raw   = captured_raw { response }
         @last_usage = extract_usage_from_response(response)
         @last_model             = response["model"]
@@ -60,7 +60,7 @@ module ActiveAI
           stream_options: { include_usage: true }
         )
 
-        client.chat(parameters: params)
+        with_deadline { client.chat(parameters: params) }
         @last_text  = accumulator["text"].to_s
         @last_usage = normalize_usage(accumulator)
         record_streamed_facts(accumulator)

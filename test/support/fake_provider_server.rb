@@ -126,6 +126,10 @@ class FakeProviderServer
       finish(socket, action[:then])
     when :hang
       sleep
+    when :trickle
+      # A stream that keeps sending a chunk every 100 ms and never finishes: each chunk is in time, the whole is not.
+      socket.write("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n")
+      loop { socket.write(": still here\n\n"); socket.flush; sleep 0.1 }
     when :reset
       reset_connection(socket)
     end

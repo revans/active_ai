@@ -48,10 +48,15 @@ module ActiveAI
       @redacted = redacted
       @cause_withheld = cause_withheld || redacted
       @source = source
+      @extra_requests = 0
     end
 
     # The class name of the SDK exception this was made from, e.g. "Anthropic::Errors::RateLimitError", kept even when the exception itself is not.
     attr_reader :source
+
+    # Requests ActiveAI sent for this call beyond the one asked for (OpenAI's re-send to read a cut-off error body). The SDK's own
+    # retries are not counted: max_retries: 0 is how to rule them out.
+    attr_accessor :extra_requests
 
     # True when the original exception is not attached as `cause`: with redaction on, or with a key given for the call. The
     # original's message and body carry whatever the provider said, which can quote the prompt or echo the key.

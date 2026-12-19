@@ -69,7 +69,7 @@ module ActiveAI
       def call(canonical)
         begin_call(canonical)
         reset_last_call
-        response  = client.responses.create(parameters: build_params(canonical))
+        response  = with_deadline { client.responses.create(parameters: build_params(canonical)) }
         @last_raw = captured_raw { response }
         settle(response, Array(response["output"]))
         raise_failed(response)
@@ -87,7 +87,7 @@ module ActiveAI
         params         = build_params(canonical)
 
         begin
-          client.responses.create(parameters: params.merge(stream: proc { |event, _| check_deadline!; @last_raw&.push(event); handle_event(event, state, &block) }))
+          with_deadline { client.responses.create(parameters: params.merge(stream: proc { |event, _| check_deadline!; @last_raw&.push(event); handle_event(event, state, &block) })) }
         rescue ::OpenAI::Error, Faraday::Error => provider_error
           failure = explain_rejection(provider_error_from(provider_error), provider_error, params)
           raise failure, cause: (failure.cause_withheld? ? nil : provider_error)
@@ -279,6 +279,12 @@ module ActiveAI
       # more, not streamed and limited to a few tokens, to get OpenAI's whole explanation. If that is accepted after
       # all, or fails differently, the first error stands.
       def explain_rejection(error, provider_error, params)
+        result = explain_rejection_once(error, provider_error, params)
+        result.extra_requests = @extra_requests
+        result
+      end
+
+      def explain_rejection_once(error, provider_error, params)
         return error unless call_options.nil? || call_options.explain_rejection?
         return error if ActiveAI.redact_content? # the second request exists to read the provider's text, which redaction withholds
         return error unless error.status && error.status.between?(400, 499) && ![ 408, 429 ].include?(error.status)

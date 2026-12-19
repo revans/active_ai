@@ -33,7 +33,7 @@ module ActiveAI
           # stream_options intentionally omitted — xAI includes usage per-chunk
         )
 
-        client.chat(parameters: params)
+        with_deadline { client.chat(parameters: params) }
         @last_usage = normalize_usage(accumulator)
         finalize_tool_calls(accumulator)
       rescue ::OpenAI::Error, Faraday::Error => provider_error

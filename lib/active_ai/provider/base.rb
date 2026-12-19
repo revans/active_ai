@@ -1,6 +1,7 @@
 require "digest"
 require "net/http"
 require "json"
+require "timeout"
 require_relative "failure"
 
 module ActiveAI
@@ -204,6 +205,21 @@ module ActiveAI
       # How long one request may take: the call's timeout, cut short by what is left of the deadline.
       def request_timeout
         [ call_options&.timeout, remaining_budget ].compact.min
+      end
+
+      # Raised inside a request that ran past the deadline, from the timer below. An Exception, not a StandardError, so no
+      # HTTP library's rescue can swallow it on the way out; with_deadline turns it into ActiveAI::DeadlineExceeded.
+      class DeadlineHit < Exception; end # rubocop:disable Lint/InheritException
+
+      # Runs a request under the call's overall deadline. A socket timeout alone is not enough: it restarts every time a byte
+      # arrives, so a stream that trickles keep-alive lines would never end. Without a deadline it just yields.
+      def with_deadline
+        left = remaining_budget
+        return yield unless left
+
+        Timeout.timeout(left, DeadlineHit) { yield }
+      rescue DeadlineHit
+        raise ActiveAI::DeadlineExceeded.new(deadline: call_options&.deadline, phase: :sent_no_response, idempotency: @idempotency)
       end
 
       # Raises ActiveAI::DeadlineExceeded when the deadline has passed. Before a send the request has not left (phase
