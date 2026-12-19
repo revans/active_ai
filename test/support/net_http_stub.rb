@@ -31,9 +31,12 @@ module NetHttpStub
     fake_http.define_singleton_method(:read_timeout=) { |_| }
     fake_http.define_singleton_method(:request, &request_impl)
 
+    # Net::HTTP has its own singleton .new (it handles the proxy arguments), so put that one back afterwards: removing the
+    # override would leave Class#new, and a later real connection (Faraday passes extra arguments) would fail to build.
+    original = Net::HTTP.method(:new)
     Net::HTTP.define_singleton_method(:new) { |*_args| fake_http }
     yield
   ensure
-    Net::HTTP.singleton_class.send(:remove_method, :new)
+    Net::HTTP.define_singleton_method(:new, original) if original
   end
 end
