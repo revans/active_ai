@@ -86,6 +86,12 @@ module ActiveAI
           message_stream.text.each { |text| yield text }
         end
         accumulated_message         = message_stream.accumulated_message
+        # A stream that ends without a stop reason was cut off (no message_stop): what it carries is not an answer, and the
+        # tokens it reported may have been billed. The same rule the OpenAI provider applies.
+        if accumulated_message.respond_to?(:stop_reason) && accumulated_message.stop_reason.nil?
+          raise ActiveAI::ProviderError.new("Anthropic: the response stream ended before the answer was finished",
+            phase: :sent_no_response, usage: partial_usage(message_stream), idempotency: @idempotency)
+        end
         @last_usage             = extract_usage(accumulated_message)
         record_facts(accumulated_message)
         @last_raw               = captured_raw { raw_message(accumulated_message) }

@@ -127,7 +127,7 @@ module ActiveAI
     def agent_request(event)
       p = event.payload
       debug "  #{color('ActiveAI request', CYAN, bold: false)} #{p[:agent_class]} ##{p[:turn]} #{p[:model]}" \
-            " (messages=#{Array(p[:messages]).size} tools=#{Array(p[:tools]).size})#{traced(p)}"
+            " (messages=#{p[:messages_count] || Array(p[:messages]).size} tools=#{(p[:tool_names] || p[:tools]).then { |tools| Array(tools).size }})#{traced(p)}"
     end
 
     private

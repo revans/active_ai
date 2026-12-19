@@ -472,8 +472,8 @@ module ActiveAI
       def as_deadline_error(error, call)
         return nil unless error.is_a?(ActiveAI::ProviderError) && !error.is_a?(ActiveAI::DeadlineExceeded) && error.timeout?
 
-        ActiveAI::DeadlineExceeded.new(deadline: call.deadline, phase: error.phase, usage: error.usage,
-          idempotency: error.idempotency, provider_request_id: error.provider_request_id)
+        ActiveAI::DeadlineExceeded.new(deadline: call.deadline, phase: error.phase, usage: error.usage, idempotency: error.idempotency,
+          provider_request_id: error.provider_request_id, cause: (error.cause_withheld? ? nil : error), cause_withheld: error.cause_withheld?)
       end
 
       # Builds the canonical params hash for the provider. Calls build_system_prompt,

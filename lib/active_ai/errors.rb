@@ -24,12 +24,12 @@ module ActiveAI
     # Anything the provider code cannot place is :sent_no_response, never :not_sent: a wrong :not_sent is a double charge.
     PHASES = %i[not_sent sent_no_response responded].freeze
 
-    attr_reader :cause, :status, :provider_message, :type, :code, :param, :phase, :retry_after, :provider_request_id,
+    attr_reader :status, :provider_message, :type, :code, :param, :phase, :retry_after, :provider_request_id,
                 :usage, :idempotency
 
     def initialize(msg = nil, cause: nil, status: nil, provider_message: nil, type: nil, code: nil, param: nil,
                    phase: nil, retry_after: nil, provider_request_id: nil, usage: nil, idempotency: nil,
-                   timeout: false, redacted: false)
+                   timeout: false, redacted: false, cause_withheld: false, source: nil)
       super(msg)
       raise ArgumentError, "phase must be one of #{PHASES.inspect}, got #{phase.inspect}" if phase && !PHASES.include?(phase)
 
@@ -46,7 +46,19 @@ module ActiveAI
       @idempotency = idempotency
       @timeout = timeout
       @redacted = redacted
+      @cause_withheld = cause_withheld || redacted
+      @source = source
     end
+
+    # The class name of the SDK exception this was made from, e.g. "Anthropic::Errors::RateLimitError", kept even when the exception itself is not.
+    attr_reader :source
+
+    # True when the original exception is not attached as `cause`: with redaction on, or with a key given for the call. The
+    # original's message and body carry whatever the provider said, which can quote the prompt or echo the key.
+    def cause_withheld? = @cause_withheld
+
+    # The exception this one was raised from, unless it was withheld (see cause_withheld?).
+    def cause = @cause.nil? ? super : @cause
 
     def network? = status.nil?
     def rate_limited? = status == 429

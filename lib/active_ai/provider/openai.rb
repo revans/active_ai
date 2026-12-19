@@ -89,7 +89,8 @@ module ActiveAI
         begin
           client.responses.create(parameters: params.merge(stream: proc { |event, _| check_deadline!; @last_raw&.push(event); handle_event(event, state, &block) }))
         rescue ::OpenAI::Error, Faraday::Error => provider_error
-          raise explain_rejection(provider_error_from(provider_error), provider_error, params), cause: (ActiveAI.redact_content? ? nil : provider_error)
+          failure = explain_rejection(provider_error_from(provider_error), provider_error, params)
+          raise failure, cause: (failure.cause_withheld? ? nil : provider_error)
         end
 
         response = state[:response] or raise ActiveAI::ProviderError.new(

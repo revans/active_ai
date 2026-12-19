@@ -9,7 +9,7 @@ module ActiveAI
     end
 
     def reveal = @value
-    def blank? = @value.empty?
+    def blank? = @value.strip.empty?
     def present? = !blank?
     def to_s = FILTERED
     def inspect = "#<ActiveAI::Secret #{FILTERED}>"

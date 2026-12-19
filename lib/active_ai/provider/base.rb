@@ -152,7 +152,7 @@ module ActiveAI
         @call_options = canonical[:call]
         @deadline_at  = canonical[:deadline_at]
         @extra_requests = 0
-        @known_keys   = Array(@call_options&.api_keys&.values).map(&:reveal)
+        @known_keys   = Array(@call_options&.api_keys&.values) # Secrets, so inspecting a provider never shows a key
         @idempotency  = idempotency_state
         @client       = nil if @call_options # this call's key, timeout and retries define its client; a call with none keeps what it had
         check_deadline!(before_send: true)
@@ -192,7 +192,7 @@ module ActiveAI
             "(strict_keys). Pass api_key: or ActiveAI.with_api_key(#{provider}: key)."
         end
         key = ActiveAI.config.api_key_for(provider)
-        (@known_keys ||= []) << key if key.present?
+        (@known_keys ||= []) << ActiveAI::Secret.new(key) if key.present?
         key
       end
 
@@ -245,11 +245,12 @@ module ActiveAI
         asked
       end
 
-      # Raises the ProviderError for what an SDK raised. With redaction on the original exception is not attached either
-      # (its message carries the provider's body), including the one Ruby would attach on its own.
+      # Raises the ProviderError for what an SDK raised. When the original exception is withheld (redaction on, or a key
+      # given for the call: its message carries the provider's body) it is not attached either, including the one Ruby would
+      # attach on its own.
       def raise_provider_error(error, usage: nil)
         provider_error = provider_error_from(error, usage: usage)
-        raise provider_error, cause: (provider_error.redacted? ? nil : error)
+        raise provider_error, cause: (provider_error.cause_withheld? ? nil : error)
       end
 
       def provider_label
@@ -266,7 +267,10 @@ module ActiveAI
         headers  = Failure.headers_of(error)
         facts    = Failure.facts(error, status: status, headers: headers)
         redacted = ActiveAI.redact_content?
-        shared   = facts.merge(cause: (redacted ? nil : error), usage: usage, idempotency: @idempotency, redacted: redacted)
+        # With a key given for this call, the original exception is not kept either: a provider can echo the key back in its body.
+        withheld = redacted || call_options&.api_keys&.any?
+        shared   = facts.merge(cause: (withheld ? nil : error), usage: usage, idempotency: @idempotency, redacted: redacted,
+                               cause_withheld: withheld, source: error.class.name)
 
         if status.nil?
           text = redacted ? "no response (#{facts[:timeout] ? 'timed out' : 'connection failed'}, #{facts[:phase]})" : nil
@@ -340,7 +344,7 @@ module ActiveAI
       end
 
       def clean_message(text)
-        text = Array(@known_keys).reduce(text.to_s) { |memo, key| key.length >= 8 ? memo.gsub(key, "[redacted]") : memo }
+        text = Array(@known_keys).map(&:reveal).reduce(text.to_s) { |memo, key| key.length >= 8 ? memo.gsub(key, "[redacted]") : memo }
         text.to_s.gsub(KEY_SHAPED, "[redacted]").gsub(/[[:cntrl:]]+/, " ").squish.truncate(MAX_PROVIDER_MESSAGE)
       end
     end
